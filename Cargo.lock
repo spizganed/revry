@@ -1711,7 +1711,6 @@ dependencies = [
  "rodio",
  "signal-hook",
  "tempfile",
- "tokio",
  "tray-icon",
  "x11rb",
 ]
