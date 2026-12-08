@@ -3,7 +3,7 @@
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 use ashpd::desktop::PersistMode;
@@ -41,12 +41,29 @@ impl From<pw::Error> for CaptureError {
     }
 }
 
+/// Returns the tokio runtime for all portal calls in the process.
+///
+/// ashpd keeps one D-Bus connection for the process. Its reader task runs
+/// on the runtime that made the first portal call. If that runtime stops,
+/// all later portal calls wait forever. Thus every portal call must use
+/// this runtime, which lives until the process exits.
+pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("revry-portal")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| CaptureError::Portal(format!("portal runtime: {e}")))
+}
+
 /// Returns `true` if the ScreenCast portal answers and offers monitors.
 pub fn portal_available() -> bool {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(rt) = portal_runtime() else {
         return false;
     };
     rt.block_on(async {
@@ -242,14 +259,10 @@ fn capture_thread(
     error: ErrorSlot,
     ready: Ready,
 ) {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    {
+    let rt = match portal_runtime() {
         Ok(rt) => rt,
         Err(e) => {
-            let _ = ready.send(Err(CaptureError::Io(e)));
+            let _ = ready.send(Err(e));
             return;
         }
     };

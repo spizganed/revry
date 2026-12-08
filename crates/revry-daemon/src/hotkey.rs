@@ -222,10 +222,9 @@ mod portal {
         let r = std::thread::Builder::new()
             .name("revry-hotkey-portal".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
+                // ashpd shares one D-Bus connection with the capture code,
+                // so use the same process-wide runtime.
+                let rt = match revry_capture::wayland::portal_runtime() {
                     Ok(rt) => rt,
                     Err(e) => {
                         log::warn!("hotkey portal: runtime: {e}; {FALLBACK_HINT}");
