@@ -39,6 +39,6 @@ package() {
   done
   install -Dm755 target/release/revry-daemon "$pkgdir/usr/bin/revry-daemon"
   install -Dm755 target/release/revry-ui "$pkgdir/usr/bin/revry-ui"
-  install -Dm644 packaging/linux/revry.desktop "$pkgdir/usr/share/applications/revry.desktop"
+  install -Dm644 packaging/linux/revry.desktop "$pkgdir/usr/share/applications/dev.revry.Revry.desktop"
   install -Dm644 packaging/linux/revry-daemon.service "$pkgdir/usr/lib/systemd/user/revry-daemon.service"
 }

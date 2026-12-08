@@ -47,6 +47,10 @@ impl From<pw::Error> for CaptureError {
 /// on the runtime that made the first portal call. If that runtime stops,
 /// all later portal calls wait forever. Thus every portal call must use
 /// this runtime, which lives until the process exits.
+///
+/// The first call also registers the process as the host app
+/// `dev.revry.Revry`. Without it the portal dialog says "unidentifiable
+/// application". An old portal or a repeated register only gives a debug log.
 pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -56,6 +60,12 @@ pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
+            .inspect(|rt| {
+                let id = ashpd::AppID::try_from("dev.revry.Revry").expect("valid app ID");
+                if let Err(e) = rt.block_on(ashpd::register_host_app(id)) {
+                    log::debug!("portal host app register: {e}");
+                }
+            })
     })
     .as_ref()
     .map_err(|e| CaptureError::Portal(format!("portal runtime: {e}")))

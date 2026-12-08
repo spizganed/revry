@@ -12,7 +12,7 @@ assets = [
   { source = "target/release/revry", dest = "/usr/bin/revry", mode = "755" },
   { source = "target/release/revry-daemon", dest = "/usr/bin/revry-daemon", mode = "755" },
   { source = "target/release/revry-ui", dest = "/usr/bin/revry-ui", mode = "755" },
-  { source = "packaging/linux/revry.desktop", dest = "/usr/share/applications/revry.desktop", mode = "644" },
+  { source = "packaging/linux/revry.desktop", dest = "/usr/share/applications/dev.revry.Revry.desktop", mode = "644" },
   { source = "assets/icons/hicolor/16x16.png", dest = "/usr/share/icons/hicolor/16x16/apps/revry.png", mode = "644" },
   { source = "assets/icons/hicolor/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/revry.png", mode = "644" },
   { source = "assets/icons/hicolor/48x48.png", dest = "/usr/share/icons/hicolor/48x48/apps/revry.png", mode = "644" },

@@ -42,7 +42,7 @@ Profile resolve:
 
 ## Capture
 
-`revry-capture` gives one `CaptureSource` with `start(sender)` and `stop`. It sends `CapturedFrame` values (SHM bytes or DMA-BUF fds) over a bounded `crossbeam-channel`. On Wayland it opens a ScreenCast portal session and a PipeWire stream. The stream offers DMA-BUF and SHM formats. A pure function, `select_path`, picks the path for each buffer and renegotiates to SHM when DMA-BUF is not usable (for example `DRM_FORMAT_MOD_INVALID`), so capture never goes black. Without a portal it uses X11 MIT-SHM. Details: `docs/design/capture.md`.
+`revry-capture` gives one `CaptureSource` with `start(sender)` and `stop`. It sends `CapturedFrame` values (SHM bytes or DMA-BUF fds) over a bounded `crossbeam-channel`. On Wayland it opens a ScreenCast portal session and a PipeWire stream. The stream offers DMA-BUF and SHM formats. A pure function, `select_path`, picks the path for each buffer and renegotiates to SHM when DMA-BUF is not usable (for example `DRM_FORMAT_MOD_INVALID`), so capture never goes black. Before the first portal call, `portal_runtime` registers the process as host app `dev.revry.Revry` (portal Registry), so the dialog names Revry; the installed desktop file is `dev.revry.Revry.desktop`. Without a portal it uses X11 MIT-SHM. Details: `docs/design/capture.md`.
 
 ## Audio
 

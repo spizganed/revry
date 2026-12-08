@@ -25,5 +25,13 @@ binaries-dir = "../../target/release"
 # Ubuntu 26.04 names. FFmpeg 8 is libavcodec62.
 depends = ["libavcodec62", "libavformat62", "libswscale9", "libpipewire-0.3-0t64", "libva2", "xdg-desktop-portal"]
 section = "video"
-desktop-template = "desktop.in"
-files = { "usr/lib/systemd/user/revry-daemon.service" = "revry-daemon.service" }
+# The portal reads the app ID from the desktop file name.
+files = { "usr/lib/systemd/user/revry-daemon.service" = "revry-daemon.service", "usr/share/applications/dev.revry.Revry.desktop" = "revry.desktop" }
+
+[linux]
+# Each format installs `revry.desktop` under its own name (below and above).
+generate-desktop-entry = false
+
+[appimage]
+# linuxdeploy needs the desktop file named after the main binary.
+files = { "usr/share/applications/revry.desktop" = "revry.desktop" }
