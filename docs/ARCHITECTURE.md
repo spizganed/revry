@@ -33,6 +33,14 @@ Profile resolve:
 1. A PCI ID override match wins.
 2. Else the resolver matches vendor and generation.
 
+## Encode
+
+`revry-encode` uses the system FFmpeg libraries through `ffmpeg-next` (see `docs/adr/004-ffmpeg-libraries.md`). `backend::candidates` turns a GPU profile into an ordered list of encoders with option sets: NVENC for NVIDIA, VA-API for AMD and Intel, the profile codec first, then HEVC, then H.264. A VA-API candidate has a full option set and a minimal set; `Encoder::open` tries each set in order and takes the first that opens. Software encoders (`libx264`, `libx265`) appear only when the caller asks for them. `Encoder` takes CPU frames (NV12 or BGRA), converts them with `libswscale` when the encoder needs a different format, and returns packets with times in microseconds. `ReplayBuffer` keeps these packets in RAM behind a `Mutex`. Each packet has a stream index, so audio tracks can share the ring. Eviction drops whole GOPs and keeps at least `buffer_seconds`, so the buffer always starts at a video keyframe. `snapshot()` copies the packet list; the data is shared through `Arc`, so a save does not block the encoder. `save` writes MKV or fragmented MP4 by stream copy with timestamps from 0. `trim` and `mute_tracks` remux a file by stream copy; a trim starts at the keyframe at or before the in point.
+
+## Capture
+
+`revry-capture` gives one `CaptureSource` with `start(sender)` and `stop`. It sends `CapturedFrame` values (SHM bytes or DMA-BUF fds) over a bounded `crossbeam-channel`. On Wayland it opens a ScreenCast portal session and a PipeWire stream. The stream offers DMA-BUF and SHM formats. A pure function, `select_path`, picks the path for each buffer and renegotiates to SHM when DMA-BUF is not usable (for example `DRM_FORMAT_MOD_INVALID`), so capture never goes black. Without a portal it uses X11 MIT-SHM. Details: `docs/design/capture.md`.
+
 ## IPC
 
 The daemon listens on a Unix domain socket. Clients are `revry` and `revry-ui`. The code is in `crates/revry-core/src/ipc.rs`.

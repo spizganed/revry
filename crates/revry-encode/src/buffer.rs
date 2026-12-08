@@ -1,0 +1,219 @@
+//! RAM replay buffer of encoded packets.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use crate::frame::{EncodedPacket, TIME_BASE_DEN};
+
+/// A copy of the buffer at one moment. Packet data is shared (`Arc`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Packets in decode order. The first packet is a keyframe of the
+    /// reference stream.
+    pub packets: Vec<EncodedPacket>,
+}
+
+impl Snapshot {
+    /// Content length in time-base units (microseconds).
+    pub fn duration(&self) -> i64 {
+        let Some(first) = self.packets.first() else {
+            return 0;
+        };
+        let end = self
+            .packets
+            .iter()
+            .map(|p| p.pts + p.duration)
+            .max()
+            .unwrap_or(first.pts);
+        end - first.pts
+    }
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    packets: VecDeque<EncodedPacket>,
+    bytes: usize,
+    /// Largest `pts + duration` in the buffer.
+    newest_end: i64,
+}
+
+/// Ring of encoded packets for the last `buffer_seconds`.
+///
+/// Packets carry a stream index, so audio tracks share the ring with video.
+/// GOP alignment uses keyframes of the reference stream (video).
+#[derive(Debug)]
+pub struct ReplayBuffer {
+    keep: i64,
+    reference_stream: usize,
+    inner: Mutex<Inner>,
+}
+
+impl ReplayBuffer {
+    /// `reference_stream` is the stream index of the video track.
+    pub fn new(buffer_seconds: u32, reference_stream: usize) -> Self {
+        Self {
+            keep: i64::from(buffer_seconds) * i64::from(TIME_BASE_DEN),
+            reference_stream,
+            inner: Mutex::new(Inner::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while the lock is held leaves a valid deque. Keep going.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_ref_key(&self, p: &EncodedPacket) -> bool {
+        p.keyframe && p.stream_index == self.reference_stream
+    }
+
+    /// Add a packet in decode order, then evict old GOPs.
+    ///
+    /// An empty buffer accepts only a reference keyframe, so the buffer
+    /// always starts at a keyframe.
+    pub fn push(&self, packet: EncodedPacket) {
+        let mut g = self.lock();
+        if g.packets.is_empty() && !self.is_ref_key(&packet) {
+            return;
+        }
+        g.newest_end = g.newest_end.max(packet.pts + packet.duration);
+        g.bytes += packet.data.len();
+        g.packets.push_back(packet);
+        // Drop the oldest GOP while the rest still holds `keep` of content.
+        while let Some(next) = g
+            .packets
+            .iter()
+            .skip(1)
+            .position(|p| self.is_ref_key(p))
+            .map(|i| i + 1)
+        {
+            if g.newest_end - g.packets[next].pts < self.keep {
+                break;
+            }
+            let dropped: usize = g.packets.drain(..next).map(|p| p.data.len()).sum();
+            g.bytes -= dropped;
+        }
+    }
+
+    /// Copy the packet list. Data is shared, so this does not copy payloads.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            packets: self.lock().packets.iter().cloned().collect(),
+        }
+    }
+
+    /// Payload bytes in the buffer.
+    pub fn bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
+    /// Packet count.
+    pub fn len(&self) -> usize {
+        self.lock().packets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().packets.is_empty()
+    }
+
+    /// Content length in time-base units (microseconds).
+    pub fn duration(&self) -> i64 {
+        let g = self.lock();
+        g.packets.front().map_or(0, |f| g.newest_end - f.pts)
+    }
+
+    /// Remove all packets.
+    pub fn clear(&self) {
+        *self.lock() = Inner::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const FRAME: i64 = 33_333;
+
+    fn pkt(stream: usize, i: i64, key: bool, size: usize) -> EncodedPacket {
+        EncodedPacket {
+            stream_index: stream,
+            data: Arc::from(vec![0u8; size]),
+            pts: i * FRAME,
+            dts: i * FRAME,
+            duration: FRAME,
+            keyframe: key,
+        }
+    }
+
+    /// 30 fps video, GOP of 30 frames (1 s).
+    fn fill(buf: &ReplayBuffer, frames: i64) {
+        for i in 0..frames {
+            buf.push(pkt(0, i, i % 30 == 0, 100));
+        }
+    }
+
+    #[test]
+    fn eviction_keeps_keyframe_start() {
+        let buf = ReplayBuffer::new(2, 0);
+        fill(&buf, 30 * 10 + 7);
+        let s = buf.snapshot();
+        assert!(s.packets[0].keyframe);
+        assert_eq!(s.packets[0].pts % (30 * FRAME), 0);
+    }
+
+    #[test]
+    fn duration_bound() {
+        let buf = ReplayBuffer::new(2, 0);
+        for n in [60, 61, 89, 90, 91, 300, 317] {
+            buf.clear();
+            fill(&buf, n);
+            let d = buf.duration();
+            let expect_full = n * FRAME >= 2 * i64::from(TIME_BASE_DEN);
+            if expect_full {
+                assert!(d >= 2 * i64::from(TIME_BASE_DEN), "n={n} d={d}");
+            }
+            // At most `keep` plus one GOP.
+            assert!(d < 3 * i64::from(TIME_BASE_DEN) + FRAME, "n={n} d={d}");
+            assert_eq!(buf.bytes(), buf.len() * 100);
+        }
+    }
+
+    #[test]
+    fn empty_buffer_waits_for_keyframe() {
+        let buf = ReplayBuffer::new(2, 0);
+        buf.push(pkt(1, 0, true, 10)); // audio first
+        buf.push(pkt(0, 1, false, 10));
+        assert!(buf.is_empty());
+        buf.push(pkt(0, 2, true, 10));
+        buf.push(pkt(1, 2, true, 10));
+        assert_eq!(buf.len(), 2);
+    }
+
+    #[test]
+    fn audio_packets_evict_with_their_gop() {
+        let buf = ReplayBuffer::new(1, 0);
+        for i in 0..300 {
+            buf.push(pkt(0, i, i % 30 == 0, 100));
+            buf.push(pkt(1, i, true, 10));
+        }
+        let s = buf.snapshot();
+        assert_eq!(s.packets[0].stream_index, 0);
+        assert!(s.packets[0].keyframe);
+        let first = s.packets[0].pts;
+        assert!(s.packets.iter().all(|p| p.pts >= first));
+    }
+
+    #[test]
+    fn snapshot_independent_of_later_pushes() {
+        let buf = ReplayBuffer::new(1, 0);
+        fill(&buf, 45);
+        let s = buf.snapshot();
+        let before = s.clone();
+        fill(&buf, 300);
+        buf.clear();
+        assert_eq!(s, before);
+        assert!(Arc::strong_count(&s.packets[0].data) >= 1);
+        assert!(s.duration() > 0);
+    }
+}

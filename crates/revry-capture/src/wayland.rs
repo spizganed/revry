@@ -1,0 +1,526 @@
+//! Wayland capture: xdg-desktop-portal ScreenCast and a PipeWire stream.
+
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+use ashpd::desktop::PersistMode;
+use ashpd::desktop::Session;
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use crossbeam_channel::{Sender, TrySendError};
+use pipewire as pw;
+use pw::properties::properties;
+use pw::spa;
+use spa::buffer::ChunkFlags;
+use spa::buffer::meta::MetaHeader;
+use spa::param::ParamType;
+use spa::param::format::{MediaSubtype, MediaType};
+use spa::param::video::{VideoFlags, VideoInfoRaw};
+use spa::pod::Pod;
+
+use crate::CaptureError;
+use crate::diagnostics::{
+    BackendKind, BufferDataType, BufferInfo, CapturePath, Diagnostics, NegotiatedParams,
+    select_path, shm_copy_range, spa_to_drm_fourcc,
+};
+use crate::frame::{CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
+use crate::pw_params;
+use crate::token;
+
+impl From<ashpd::Error> for CaptureError {
+    fn from(e: ashpd::Error) -> Self {
+        CaptureError::Portal(e.to_string())
+    }
+}
+
+impl From<pw::Error> for CaptureError {
+    fn from(e: pw::Error) -> Self {
+        CaptureError::PipeWire(e.to_string())
+    }
+}
+
+/// Returns `true` if the ScreenCast portal answers and offers monitors.
+pub fn portal_available() -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        match Screencast::new().await {
+            Ok(p) => p
+                .available_source_types()
+                .await
+                .is_ok_and(|t| t.contains(SourceType::MONITOR)),
+            Err(_) => false,
+        }
+    })
+}
+
+/// Commands to the PipeWire loop thread.
+enum Cmd {
+    Stop,
+    RenegotiateShm,
+}
+
+/// A running portal session. The proxy and the session stay alive until
+/// the capture stops.
+struct Portal {
+    proxy: Screencast,
+    session: Session<Screencast>,
+    node_id: u32,
+    fd: OwnedFd,
+}
+
+async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> {
+    let proxy = Screencast::new().await?;
+    let session = proxy.create_session(Default::default()).await?;
+    let cursor = match proxy.available_cursor_modes().await {
+        Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
+        _ => {
+            log::warn!("portal does not offer an embedded cursor; the cursor is hidden");
+            CursorMode::HIDDEN
+        }
+    };
+    let restore = token_path.and_then(token::load_restore_token);
+    proxy
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_cursor_mode(cursor)
+                .set_sources(SourceType::MONITOR)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(restore.as_deref()),
+        )
+        .await?
+        .response()?;
+    let streams = proxy
+        .start(&session, None, Default::default())
+        .await?
+        .response()?;
+    // Each start returns a new token. Store it. Never log the token.
+    if let (Some(path), Some(new_token)) = (token_path, streams.restore_token())
+        && let Err(e) = token::save_restore_token(path, new_token)
+    {
+        log::warn!("cannot store the portal restore token: {e}");
+    }
+    let stream = streams
+        .streams()
+        .first()
+        .ok_or_else(|| CaptureError::Portal("portal returned no stream".into()))?;
+    let node_id = stream.pipe_wire_node_id();
+    log::info!(
+        "portal stream: node {node_id}, size {:?}, cursor {cursor:?}",
+        stream.size()
+    );
+    let fd = proxy
+        .open_pipe_wire_remote(&session, Default::default())
+        .await?;
+    Ok(Portal {
+        proxy,
+        session,
+        node_id,
+        fd,
+    })
+}
+
+/// Wayland capture backend.
+pub struct WaylandCapture {
+    diagnostics: Arc<Mutex<Diagnostics>>,
+    import_failed: Arc<AtomicBool>,
+    token_path: Option<PathBuf>,
+    cmd: Option<pw::channel::Sender<Cmd>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WaylandCapture {
+    pub fn new() -> Self {
+        let diag = Diagnostics {
+            backend: BackendKind::Wayland,
+            ..Default::default()
+        };
+        Self {
+            diagnostics: Arc::new(Mutex::new(diag)),
+            import_failed: Arc::new(AtomicBool::new(false)),
+            token_path: token::restore_token_path(),
+            cmd: None,
+            thread: None,
+        }
+    }
+
+    pub fn diagnostics(&self) -> Diagnostics {
+        self.diagnostics
+            .lock()
+            .map(|d| d.clone())
+            .unwrap_or_default()
+    }
+
+    /// The consumer calls this when a DMA-BUF import fails. The stream then
+    /// renegotiates to SHM.
+    pub fn report_dmabuf_import_failure(&self) {
+        self.import_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// Opens the portal (the user may see a dialog) and starts the stream.
+    /// Blocks until the stream connects or the portal fails.
+    pub fn start(&mut self, frames: Sender<CapturedFrame>) -> Result<(), CaptureError> {
+        if self.thread.is_some() {
+            return Err(CaptureError::AlreadyRunning);
+        }
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let diag = self.diagnostics.clone();
+        let import_failed = self.import_failed.clone();
+        let token_path = self.token_path.clone();
+        let thread = std::thread::Builder::new()
+            .name("revry-capture-wayland".into())
+            .spawn(move || {
+                capture_thread(token_path, frames, diag, import_failed, ready_tx);
+            })
+            .map_err(CaptureError::Io)?;
+        match ready_rx.recv() {
+            Ok(Ok(cmd)) => {
+                self.cmd = Some(cmd);
+                self.thread = Some(thread);
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(CaptureError::PipeWire("capture thread ended early".into()))
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(cmd) = self.cmd.take() {
+            let _ = cmd.send(Cmd::Stop);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Default for WaylandCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+type Ready = mpsc::Sender<Result<pw::channel::Sender<Cmd>, CaptureError>>;
+
+fn capture_thread(
+    token_path: Option<PathBuf>,
+    frames: Sender<CapturedFrame>,
+    diag: Arc<Mutex<Diagnostics>>,
+    import_failed: Arc<AtomicBool>,
+    ready: Ready,
+) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = ready.send(Err(CaptureError::Io(e)));
+            return;
+        }
+    };
+    let portal = match rt.block_on(open_portal(token_path.as_deref())) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let Portal {
+        proxy,
+        session,
+        node_id,
+        fd,
+    } = portal;
+    if let Err(e) = run_stream(fd, node_id, frames, diag, import_failed, &ready) {
+        log::error!("PipeWire stream ended with an error: {e}");
+        // The receiver still waits only if the stream failed before connect.
+        let _ = ready.send(Err(e));
+    }
+    if let Err(e) = rt.block_on(session.close()) {
+        log::debug!("portal session close failed: {e}");
+    }
+    drop(proxy);
+}
+
+/// Per-stream state that the listener callbacks share.
+struct StreamState {
+    info: VideoInfoRaw,
+    params: NegotiatedParams,
+    has_format: bool,
+    renegotiation_sent: bool,
+    frames: Sender<CapturedFrame>,
+    diag: Arc<Mutex<Diagnostics>>,
+    import_failed: Arc<AtomicBool>,
+    cmd: pw::channel::Sender<Cmd>,
+    mainloop: pw::main_loop::MainLoopRc,
+}
+
+fn pods(bytes: &[Vec<u8>]) -> Vec<&Pod> {
+    bytes
+        .iter()
+        .map(|b| Pod::from_bytes(b).expect("pw_params builds valid pods"))
+        .collect()
+}
+
+fn run_stream(
+    fd: OwnedFd,
+    node_id: u32,
+    frames: Sender<CapturedFrame>,
+    diag: Arc<Mutex<Diagnostics>>,
+    import_failed: Arc<AtomicBool>,
+    ready: &Ready,
+) -> Result<(), CaptureError> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
+    let core = context.connect_fd_rc(fd, None)?;
+    let stream = pw::stream::StreamRc::new(
+        core,
+        "revry-capture",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Video",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Screen",
+        },
+    )?;
+
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
+    let state = StreamState {
+        info: VideoInfoRaw::default(),
+        params: NegotiatedParams::default(),
+        has_format: false,
+        renegotiation_sent: false,
+        frames,
+        diag: diag.clone(),
+        import_failed,
+        cmd: cmd_tx.clone(),
+        mainloop: mainloop.clone(),
+    };
+
+    let _listener = stream
+        .add_local_listener_with_user_data(state)
+        .state_changed(|_, st, old, new| {
+            log::info!("PipeWire stream state: {old:?} -> {new:?}");
+            if let pw::stream::StreamState::Error(msg) = new {
+                log::error!("PipeWire stream error: {msg}");
+                st.mainloop.quit();
+            }
+        })
+        .param_changed(on_param_changed)
+        .process(on_process)
+        .register()?;
+
+    // The renegotiation runs from the loop, outside the process callback.
+    let reneg_stream = stream.clone();
+    let quit_loop = mainloop.clone();
+    let reneg_diag = diag;
+    let _attached = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
+        Cmd::Stop => quit_loop.quit(),
+        Cmd::RenegotiateShm => {
+            log::warn!("renegotiating the PipeWire stream with SHM formats first");
+            if let Ok(mut d) = reneg_diag.lock() {
+                d.shm_renegotiated = true;
+            }
+            let bytes = pw_params::shm_first_formats();
+            if let Err(e) = reneg_stream.update_params(&mut pods(&bytes)) {
+                log::error!("SHM renegotiation failed: {e}");
+            }
+        }
+    });
+
+    let bytes = pw_params::initial_formats();
+    stream.connect(
+        spa::utils::Direction::Input,
+        Some(node_id),
+        pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+        &mut pods(&bytes),
+    )?;
+    if ready.send(Ok(cmd_tx)).is_err() {
+        return Ok(());
+    }
+    mainloop.run();
+    let _ = stream.disconnect();
+    Ok(())
+}
+
+fn on_param_changed(
+    stream: &pw::stream::Stream,
+    st: &mut StreamState,
+    id: u32,
+    param: Option<&Pod>,
+) {
+    let Some(param) = param else { return };
+    if id != ParamType::Format.as_raw() {
+        return;
+    }
+    match spa::param::format_utils::parse_format(param) {
+        Ok((MediaType::Video, MediaSubtype::Raw)) => {}
+        _ => return,
+    }
+    if let Err(e) = st.info.parse(param) {
+        log::warn!("cannot parse the negotiated video format: {e:?}");
+        return;
+    }
+    let has_modifier = st.info.flags().contains(VideoFlags::MODIFIER);
+    let modifier = has_modifier.then(|| st.info.modifier());
+    let spa_raw = st.info.format().as_raw();
+    let size = st.info.size();
+    st.params.modifier = modifier;
+    st.params.shm_renegotiated = st.renegotiation_sent;
+    st.has_format = true;
+    if let Ok(mut d) = st.diag.lock() {
+        d.set_format(
+            Some(spa_raw),
+            spa_to_drm_fourcc(spa_raw),
+            size.width,
+            size.height,
+            modifier,
+        );
+        log::info!("negotiated: {}", d.summary());
+    }
+    let bytes = [
+        pw_params::serialize(pw_params::buffers_param(has_modifier)),
+        pw_params::serialize(pw_params::meta_header_param()),
+    ];
+    if let Err(e) = stream.update_params(&mut pods(&bytes)) {
+        log::error!("cannot set buffer params: {e}");
+    }
+}
+
+/// Duplicates an fd with `FD_CLOEXEC`. The frame owns the copy.
+fn dup_fd(raw: i64) -> Option<OwnedFd> {
+    let raw = i32::try_from(raw).ok().filter(|r| *r >= 0)?;
+    // SAFETY: fcntl with F_DUPFD_CLOEXEC does not touch memory. A bad fd
+    // returns -1.
+    let new = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+    // SAFETY: `new` is a fresh fd that nothing else owns.
+    (new >= 0).then(|| unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
+    let Some(mut buffer) = stream.dequeue_buffer() else {
+        return;
+    };
+    if !st.has_format {
+        return;
+    }
+    let pts_ns = buffer
+        .find_meta::<MetaHeader>()
+        .map(|h| h.pts())
+        .filter(|p| *p > 0)
+        .map_or_else(monotonic_ns, |p| p as u64);
+    let datas = buffer.datas_mut();
+    if datas.is_empty() {
+        return;
+    }
+    st.params.dmabuf_import_failed = st.import_failed.load(Ordering::Relaxed);
+
+    let raw = *datas[0].as_raw();
+    let chunk = datas[0].chunk();
+    let (chunk_size, chunk_offset, chunk_stride) = (chunk.size(), chunk.offset(), chunk.stride());
+    let info = BufferInfo {
+        data_type: BufferDataType::from_raw(raw.type_),
+        mapped: !raw.data.is_null(),
+        corrupted: chunk.flags().contains(ChunkFlags::CORRUPTED),
+        chunk_size,
+    };
+    let decision = select_path(&st.params, &info);
+    if let Ok(mut d) = st.diag.lock()
+        && d.record_buffer(info.data_type, decision, chunk_size)
+    {
+        log::info!("buffer path: {}", d.summary());
+    }
+
+    let spa_raw = st.info.format().as_raw();
+    let Some(format) = spa_to_drm_fourcc(spa_raw) else {
+        return;
+    };
+    let size = st.info.size();
+    let data = match decision.path {
+        CapturePath::Skip => return,
+        CapturePath::RenegotiateShm => {
+            if !st.renegotiation_sent {
+                st.renegotiation_sent = true;
+                let _ = st.cmd.send(Cmd::RenegotiateShm);
+            }
+            return;
+        }
+        CapturePath::Shm => {
+            let bpp = packed_bytes_per_pixel(format).unwrap_or(4);
+            let stride = u32::try_from(chunk_stride)
+                .ok()
+                .filter(|s| *s > 0)
+                .unwrap_or(size.width * bpp);
+            let range = shm_copy_range(chunk_offset, chunk_size, stride, size.height, raw.maxsize);
+            match (range, datas[0].data()) {
+                (Some(r), Some(mem)) => FrameData::Shm {
+                    bytes: mem[r].to_vec(),
+                    stride,
+                },
+                _ => {
+                    count_drop(&st.diag);
+                    return;
+                }
+            }
+        }
+        CapturePath::DmaBuf => {
+            let mut fds = Vec::with_capacity(datas.len());
+            let mut offsets = Vec::with_capacity(datas.len());
+            let mut strides = Vec::with_capacity(datas.len());
+            for d in datas.iter() {
+                let Some(fd) = dup_fd(d.as_raw().fd) else {
+                    count_drop(&st.diag);
+                    return;
+                };
+                fds.push(fd);
+                offsets.push(d.chunk().offset());
+                strides.push(d.chunk().stride().max(0) as u32);
+            }
+            FrameData::DmaBuf {
+                fds,
+                offsets,
+                strides,
+                modifier: st.params.modifier.unwrap_or(crate::frame::drm::MOD_INVALID),
+            }
+        }
+    };
+    let frame = CapturedFrame {
+        width: size.width,
+        height: size.height,
+        format,
+        spa_format: Some(spa_raw),
+        pts_ns,
+        data,
+    };
+    match st.frames.try_send(frame) {
+        Ok(()) => {
+            if let Ok(mut d) = st.diag.lock() {
+                d.frames += 1;
+            }
+        }
+        Err(TrySendError::Full(_)) => count_drop(&st.diag),
+        Err(TrySendError::Disconnected(_)) => st.mainloop.quit(),
+    }
+}
+
+fn count_drop(diag: &Mutex<Diagnostics>) {
+    if let Ok(mut d) = diag.lock() {
+        d.dropped += 1;
+    }
+}
