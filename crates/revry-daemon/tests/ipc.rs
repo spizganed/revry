@@ -48,6 +48,7 @@ fn options(save_dir: &Path, mode: CaptureMode) -> Options {
         }),
         buffer_seconds: Some(3),
         desktop: false,
+        job_exe: Some(env!("CARGO_BIN_EXE_revry-daemon").into()),
     }
 }
 
@@ -155,7 +156,24 @@ fn allowlist_waits_for_app() {
 fn stale_socket_is_replaced() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("daemon.sock");
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    // Bind a stream socket but do not listen, then close it. A listener is
+    // not safe here: a test that forks at the same time keeps the fd open
+    // until exec, so connect can succeed.
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: plain libc calls on a local fd and a zeroed sockaddr_un. The
+    // path is shorter than sun_path (tempdir under /tmp).
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0);
+        let mut addr: libc::sockaddr_un = std::mem::zeroed();
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, s) in addr.sun_path.iter_mut().zip(c_path.as_bytes()) {
+            *d = *s as libc::c_char;
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0);
+        libc::close(fd);
+    }
     assert!(path.exists());
     bind(&path).unwrap();
 }
@@ -205,4 +223,89 @@ fn shrink_rejects_bad_requests() {
         target_mb: 0,
     };
     assert!(matches!(daemon.handle_request(&zero), Response::Error(_)));
+}
+
+fn make_input(path: &Path, size: &str, seconds: &str) {
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=size={size}:rate=30"))
+        .args([
+            "-t",
+            seconds,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-y",
+        ])
+        .arg(path)
+        .status()
+        .expect("ffmpeg runs")
+        .success();
+    assert!(ok);
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The Shrink job runs in a child process and writes the output.
+#[test]
+fn shrink_runs_in_a_child_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("in.mp4");
+    make_input(&input, "640x360", "3");
+    let daemon = Daemon::new(
+        &options(tmp.path(), CaptureMode::Manual),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let Response::Shrunk(out) = daemon.handle_request(&Request::Shrink {
+        input: input.clone(),
+        target_mb: 1,
+    }) else {
+        panic!("shrink failed");
+    };
+    assert_eq!(out.file_name().unwrap(), "in_1mb.mp4");
+    assert!(std::fs::metadata(&out).unwrap().len() <= 1_000_000);
+    assert_eq!(dir_names(tmp.path()), ["in.mp4", "in_1mb.mp4"]);
+    daemon.shutdown();
+}
+
+/// A failed job leaves no output and no temporary file.
+#[test]
+fn failed_shrink_leaves_no_output_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("bad.mkv");
+    std::fs::write(&input, b"not a video").unwrap();
+    let daemon = Daemon::new(
+        &options(tmp.path(), CaptureMode::Manual),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(daemon.shrink(&input, 10, &|| false).is_err());
+    assert_eq!(dir_names(tmp.path()), ["bad.mkv"]);
+    daemon.shutdown();
+}
+
+/// A client that leaves ends the child. No output, no temporary file.
+#[test]
+fn cancelled_shrink_removes_temp_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("long.mp4");
+    make_input(&input, "1280x720", "60");
+    let daemon = Daemon::new(
+        &options(tmp.path(), CaptureMode::Manual),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let start = std::time::Instant::now();
+    let gone = || start.elapsed() > Duration::from_secs(2);
+    let err = daemon.shrink(&input, 20, &gone).unwrap_err();
+    assert!(err.contains("cancelled"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(dir_names(tmp.path()), ["long.mp4"]);
+    daemon.shutdown();
 }

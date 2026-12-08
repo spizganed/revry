@@ -1709,6 +1709,8 @@ dependencies = [
  "revry-core",
  "revry-encode",
  "rodio",
+ "serde",
+ "serde_json",
  "signal-hook",
  "tempfile",
  "tray-icon",

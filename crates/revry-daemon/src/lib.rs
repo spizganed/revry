@@ -9,6 +9,7 @@ pub mod hotkey;
 pub mod logger;
 pub mod monitor;
 pub mod pipeline;
+pub mod shrink_job;
 pub mod tray;
 
 use std::io;
@@ -22,7 +23,6 @@ use std::time::{Duration, Instant};
 use revry_audio::RoutingRules;
 use revry_core::ipc::{self, Request, Response, StatusInfo};
 use revry_core::{CaptureMode, Config, ContainerKind, GpuProfile, ProfileSet};
-use revry_encode::shrink::{ShrinkOptions, ShrinkTarget};
 use revry_encode::{BackendPreference, Container, DEFAULT_AUDIO_BITRATE, Snapshot, StreamParams};
 
 use backoff::Backoff;
@@ -32,8 +32,6 @@ use pipeline::{BufferHandle, Pipeline, PipelineSpec, Source, StartError, Synthet
 pub const ALLOWLIST_POLL: Duration = Duration::from_secs(2);
 /// How often a blocked pipeline start looks at the stop flag and the state.
 const START_POLL: Duration = Duration::from_millis(100);
-/// How often a Shrink job looks at the stop flag and the client.
-const JOB_POLL: Duration = Duration::from_millis(100);
 /// Shutdown waits this long for Shrink jobs to clean up.
 const JOB_WAIT: Duration = Duration::from_secs(30);
 /// A new pipeline must hold this many seconds (at most) before the start
@@ -50,6 +48,9 @@ pub struct Options {
     pub buffer_seconds: Option<u32>,
     /// Start the tray and the hotkey backends.
     pub desktop: bool,
+    /// The binary that runs Shrink jobs (see [`shrink_job`]). `None` is the
+    /// running executable. A test binary sets the daemon binary here.
+    pub job_exe: Option<PathBuf>,
 }
 
 /// The development profile: H.264, 1 s GOP, no B-frames.
@@ -211,6 +212,7 @@ pub struct Daemon {
     /// portal dialog), so `inner` is not held for it.
     control: Mutex<()>,
     stop: Arc<AtomicBool>,
+    job_exe: Option<PathBuf>,
     /// Number of running Shrink jobs. Shutdown waits for 0.
     jobs: Mutex<usize>,
     jobs_done: Condvar,
@@ -248,6 +250,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             control: Mutex::new(()),
             stop,
+            job_exe: opts.job_exe.clone(),
             jobs: Mutex::new(0),
             jobs_done: Condvar::new(),
         })
@@ -473,42 +476,28 @@ impl Daemon {
         let _job = self.begin_job().ok_or("the daemon is stopping")?;
         let output = reserve_shrunk_path(input, target_mb)
             .map_err(|e| format!("cannot create the output file: {e}"))?;
-        let mut opts = ShrinkOptions::new(
-            spec.profile.clone(),
-            ShrinkTarget::SizeMb(f64::from(target_mb)),
-        );
-        opts.backend = spec.preference;
-        let cancel = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
-            let job = scope.spawn(|| {
-                revry_encode::shrink::shrink(input, &output, &opts, &mut |_| {}, &cancel)
-            });
-            while !job.is_finished() {
-                if self.stop.load(Ordering::Relaxed) || gone() {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                std::thread::sleep(JOB_POLL);
+        let exe = match &self.job_exe {
+            Some(p) => p.clone(),
+            None => std::env::current_exe()
+                .map_err(|e| format!("cannot find the daemon binary: {e}"))?,
+        };
+        let job = shrink_job::JobSpec {
+            input: input.to_path_buf(),
+            output: output.clone(),
+            target_mb,
+            profile: spec.profile.clone(),
+            software: matches!(spec.preference, BackendPreference::Software),
+        };
+        match shrink_job::run_in_child(&exe, &job, &self.stop, gone) {
+            Ok((bytes, encoder)) => {
+                log::info!("shrink: {} ({bytes} bytes, {encoder})", output.display());
             }
-            job.join()
-        });
-        let report = match result {
-            Ok(Ok(report)) => report,
-            Ok(Err(e)) => {
+            Err(e) => {
                 // `reserve_shrunk_path` made the file. No result: remove it.
                 let _ = std::fs::remove_file(&output);
                 return Err(format!("shrink failed: {e}"));
             }
-            Err(_) => {
-                let _ = std::fs::remove_file(&output);
-                return Err("shrink thread panicked".into());
-            }
-        };
-        log::info!(
-            "shrink: {} ({} bytes, {})",
-            output.display(),
-            report.output_bytes,
-            report.encoder
-        );
+        }
         Ok(output)
     }
 
@@ -874,23 +863,9 @@ mod tests {
             synthetic: Some(SyntheticVideo::default()),
             buffer_seconds: Some(5),
             desktop: false,
+            job_exe: None,
         };
         Daemon::new(&opts, stop)
-    }
-
-    #[test]
-    fn failed_shrink_leaves_no_output_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let input = tmp.path().join("bad.mkv");
-        std::fs::write(&input, b"not a video").unwrap();
-        let d = test_daemon(Arc::new(AtomicBool::new(false)));
-        assert!(d.shrink(&input, 10, &|| false).is_err());
-        let names: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["bad.mkv"]);
-        assert_eq!(*lock(&d.jobs), 0);
     }
 
     #[test]

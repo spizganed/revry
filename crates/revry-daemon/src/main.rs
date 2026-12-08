@@ -26,11 +26,17 @@ struct Args {
     /// Do not start the tray and the hotkeys
     #[arg(long)]
     headless: bool,
+    /// Run one Shrink job for the parent daemon (internal)
+    #[arg(long = "shrink-job", hide = true)]
+    shrink_job: bool,
 }
 
 fn main() -> ExitCode {
     logger::init();
     let args = Args::parse();
+    if args.shrink_job {
+        return revry_daemon::shrink_job::run_child();
+    }
     let config_path = args.config.unwrap_or_else(revry_core::config::config_path);
     let config = match Config::load(&config_path) {
         Ok(c) => c,
@@ -60,6 +66,7 @@ fn main() -> ExitCode {
         synthetic: args.synthetic.then(SyntheticVideo::default),
         buffer_seconds: args.buffer_seconds,
         desktop: !args.headless,
+        job_exe: None,
     };
     let daemon = Daemon::new(&opts, stop);
     log::info!(
