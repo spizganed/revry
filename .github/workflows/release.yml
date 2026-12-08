@@ -28,7 +28,7 @@ jobs:
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
             libswresample-dev libavfilter-dev libavdevice-dev \
             libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libdrm-dev \
-            libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+            libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
@@ -49,6 +49,7 @@ jobs:
           mkdir -p "dist/$d"
           cp target/release/revry target/release/revry-daemon target/release/revry-ui "dist/$d/"
           cp packaging/linux/revry.desktop packaging/linux/revry-daemon.service "dist/$d/"
+          cp -r assets/icons "dist/$d/icons"
           tar -C "dist/$d" -czf "dist/$d.tar.gz" .
       - name: Checksums
         run: |

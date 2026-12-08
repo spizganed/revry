@@ -9,7 +9,7 @@ description = "Revry encode: encoder backends, replay ring buffer and stream-cop
 
 [dependencies]
 revry-core = { workspace = true }
-ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

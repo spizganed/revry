@@ -19,5 +19,8 @@ package() {
   install -Dm755 revry-daemon "$pkgdir/usr/bin/revry-daemon"
   install -Dm755 revry-ui "$pkgdir/usr/bin/revry-ui"
   install -Dm644 revry.desktop "$pkgdir/usr/share/applications/revry.desktop"
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "icons/hicolor/${s}x${s}.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/revry.png"
+  done
   install -Dm644 revry-daemon.service "$pkgdir/usr/lib/systemd/user/revry-daemon.service"
 }

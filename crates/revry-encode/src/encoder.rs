@@ -7,7 +7,7 @@ use ff::software::scaling;
 use ff::{Dictionary, Rational, codec, encoder, frame};
 use ffmpeg_next as ff;
 
-use crate::backend::{Backend, Candidate, EncoderOptions};
+use crate::backend::{Backend, Candidate, Codec, EncoderOptions};
 use crate::frame::{EncodedPacket, PixelFormat, TIME_BASE_DEN, VideoFrame};
 use crate::{EncodeError, StreamParams, init};
 
@@ -32,6 +32,9 @@ pub struct Encoder {
     frame_duration: i64,
     scaler: Option<Scaler>,
     params: StreamParams,
+    /// AV1 without a sequence header in the extradata. The first packet
+    /// sets the crop, so `stream_params` is final after the first packet.
+    crop_pending: bool,
 }
 
 /// Pixel format the encoder receives.
@@ -96,6 +99,30 @@ fn open_options(encoder: &str, options: &EncoderOptions) -> Vec<(&'static str, S
     out
 }
 
+/// Read the extradata of codec parameters. Empty when there is none.
+fn extradata(par: &codec::Parameters) -> &[u8] {
+    // SAFETY: `as_ptr` gives the valid `AVCodecParameters` of `par`. When
+    // `extradata` is not null, it points to `extradata_size` valid bytes
+    // that live as long as `par`.
+    unsafe {
+        let p = par.as_ptr();
+        if (*p).extradata.is_null() || (*p).extradata_size <= 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize)
+        }
+    }
+}
+
+/// Padding `(right, bottom)` of an AV1 stream: the coded size from the
+/// sequence header in `data` minus the requested size. The AV1 bitstream
+/// has no crop field, so the muxer must write the crop. `None` when `data`
+/// has no sequence header. A coded size below the request gives no padding.
+fn av1_padding(data: &[u8], width: u32, height: u32) -> Option<(u32, u32)> {
+    let (cw, ch) = crate::av1::coded_size(data)?;
+    Some((cw.saturating_sub(width), ch.saturating_sub(height)))
+}
+
 impl Encoder {
     /// Open the first candidate that works.
     ///
@@ -116,11 +143,23 @@ impl Encoder {
             for options in &c.option_sets {
                 match open_one(c, options, width, height, fps) {
                     Ok(enc) => {
-                        let params = StreamParams {
+                        let mut params = StreamParams {
                             parameters: codec::Parameters::from(&enc),
                             time_base: Rational(1, TIME_BASE_DEN),
                             title: None,
                         };
+                        // An AV1 encoder may code more than the requested
+                        // size. The extradata tells how much. Without it,
+                        // the first packet does.
+                        let av1 = c.codec == Codec::Av1;
+                        let mut crop_pending = av1;
+                        if av1
+                            && let Some((r, b)) =
+                                av1_padding(extradata(&params.parameters), width, height)
+                        {
+                            params.set_crop(r, b)?;
+                            crop_pending = false;
+                        }
                         return Ok(Self {
                             enc,
                             candidate: c.clone(),
@@ -131,6 +170,7 @@ impl Encoder {
                             frame_duration: i64::from(TIME_BASE_DEN) / i64::from(fps),
                             scaler: None,
                             params,
+                            crop_pending,
                         });
                     }
                     Err(e) => attempts.push(format!("{} {:?}: {e}", c.encoder, options)),
@@ -203,6 +243,13 @@ impl Encoder {
         loop {
             match self.enc.receive_packet(&mut pkt) {
                 Ok(()) => {
+                    if self.crop_pending
+                        && let Some((r, b)) =
+                            av1_padding(pkt.data().unwrap_or_default(), self.width, self.height)
+                    {
+                        self.params.set_crop(r, b)?;
+                        self.crop_pending = false;
+                    }
                     let pts = pkt.pts().unwrap_or(0);
                     let duration = match pkt.duration() {
                         0 => self.frame_duration,
@@ -273,6 +320,78 @@ mod tests {
             open_options("libx265", &o),
             vec![("x265-params", "log-level=error:open-gop=0".to_string())]
         );
+    }
+
+    /// Encode one frame with a software AV1 encoder. Returns the extradata
+    /// and the first packet. `None` when no AV1 encoder is installed.
+    fn av1_stream(w: u32, h: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+        use crate::backend::EncoderOptions;
+        init().unwrap();
+        let name = ["libsvtav1", "libaom-av1"]
+            .into_iter()
+            .find(|n| encoder::find_by_name(n).is_some())?;
+        let c = Candidate {
+            encoder: if name == "libsvtav1" {
+                "libsvtav1"
+            } else {
+                "libaom-av1"
+            },
+            backend: Backend::Software,
+            codec: Codec::Av1,
+            option_sets: vec![],
+        };
+        let opts: EncoderOptions = if name == "libsvtav1" {
+            vec![("preset", "12".into())]
+        } else {
+            vec![("cpu-used", "8".into())]
+        };
+        let mut enc = open_one(&c, &opts, w, h, 30).unwrap();
+        let par = codec::Parameters::from(&enc);
+        let extra = extradata(&par).to_vec();
+        let mut f = frame::Video::new(Pixel::YUV420P, w, h);
+        for p in 0..3 {
+            f.data_mut(p).fill(90);
+        }
+        let mut first = Vec::new();
+        let mut pkt = ff::Packet::empty();
+        for i in 0..4 {
+            f.set_pts(Some(i * 33_333));
+            enc.send_frame(&f).unwrap();
+            if first.is_empty() && enc.receive_packet(&mut pkt).is_ok() {
+                first = pkt.data().unwrap().to_vec();
+            }
+        }
+        enc.send_eof().unwrap();
+        while first.is_empty() && enc.receive_packet(&mut pkt).is_ok() {
+            first = pkt.data().unwrap().to_vec();
+        }
+        Some((extra, first))
+    }
+
+    #[test]
+    fn av1_padding_comes_from_the_sequence_header() {
+        for (w, h) in [(1920, 1088), (1280, 720), (640, 360)] {
+            let Some((extra, packet)) = av1_stream(w, h) else {
+                return;
+            };
+            // The extradata or the first packet holds the header.
+            let data = if crate::av1::coded_size(&extra).is_some() {
+                extra
+            } else {
+                packet
+            };
+            assert_eq!(crate::av1::coded_size(&data), Some((w, h)), "{w}x{h}");
+            // Same size as requested: no crop.
+            assert_eq!(av1_padding(&data, w, h), Some((0, 0)));
+        }
+        // A request of 1920x1080 with a 1920x1088 coded picture.
+        let Some((extra, packet)) = av1_stream(1920, 1088) else {
+            return;
+        };
+        let data = if extra.is_empty() { packet } else { extra };
+        assert_eq!(av1_padding(&data, 1920, 1080), Some((0, 8)));
+        assert_eq!(av1_padding(&data, 1900, 1080), Some((20, 8)));
+        assert_eq!(av1_padding(&[], 1920, 1080), None);
     }
 
     #[test]

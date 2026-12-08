@@ -1,10 +1,10 @@
 # Architecture
 
-Status: M0. Only `revry-core` has code. Other crates are stubs. This file describes the target design.
+Status: M3. Capture, encode, audio, the daemon, the CLI and the cloud bridge have code. `revry-ui` is a stub.
 
 ## Parts
 
-- `revry-core`: config, GPU profile types, profile loader, profile resolver.
+- `revry-core`: user config, GPU profile types, the built-in profiles, the GPU prober, the profile resolver and the IPC protocol.
 - `revry-capture`: capture traits. Linux uses the Wayland portal with PipeWire (DMA-BUF, with a shared-memory fallback) and an X11 path.
 - `revry-audio`: per-app audio capture from PipeWire nodes, track routing and the track mixer.
 - `revry-encode`: hardware encoders (NVENC, VA-API), the ring buffer, and the MKV and MP4 remuxer.
@@ -17,25 +17,28 @@ Status: M0. Only `revry-core` has code. Other crates are stubs. This file descri
 
 Startup:
 
-1. The daemon probes the GPU vendor, generation and encoder limits.
-2. `revry-core` resolves a profile from `profiles/gpus/*.toml`.
-3. The runtime clamps `b_frames` to the encoder limit (`effective_b_frames`).
-4. Capture and encode start and fill the ring buffer.
+1. The daemon reads `$XDG_CONFIG_HOME/revry/config.toml`. A missing file or key gives the default.
+2. The prober reads the PCI IDs in `/sys/class/drm/card*/device/{vendor,device}`.
+3. `revry-core` resolves a profile from the built-in copy of `profiles/gpus/*.toml`.
+4. The capture mode controller starts the pipeline. Capture and encode fill the ring buffer.
 
 Clip save:
 
-1. The user presses the hotkey or runs `revry clip`.
-2. The daemon flushes the ring buffer to an MKV file.
-3. The daemon plays a short chime.
+1. The user presses the hotkey, selects "Save clip" in the tray, or runs `revry clip`.
+2. The daemon copies the ring buffer (a snapshot) and writes it to `Revry_YYYY-MM-DD_HH-MM-SS.mkv` in a worker thread.
+3. The daemon sends the file path to the client, then plays a short chime.
 
 Profile resolve:
 
-1. A PCI ID override match wins.
-2. Else the resolver matches vendor and generation.
+1. The config key `profile` (a generation name) wins.
+2. Else a PCI ID override match of the selected GPU wins. `pick_gpu` selects one GPU of a known vendor: NVIDIA first, then the most VRAM (`mem_info_vram_total`), then the lowest card number. On a hybrid system this selects the discrete GPU.
+3. Else the resolver takes the baseline generation of the vendor (NVIDIA `turing`, AMD `rdna2`, Intel `qsv`). The live encoder probe (NVENC caps, VA-API attributes) will replace this step; the TODO is in `revry_core::gpu::resolve_profile`.
 
 ## Encode
 
 `revry-encode` uses the system FFmpeg libraries through `ffmpeg-next` (see `docs/adr/004-ffmpeg-libraries.md`). `backend::candidates` turns a GPU profile into an ordered list of encoders with option sets: NVENC for NVIDIA, VA-API for AMD and Intel, the profile codec first, then HEVC, then H.264. A VA-API candidate has a full option set and a minimal set; `Encoder::open` tries each set in order and takes the first that opens. Software encoders (`libx264`, `libx265`) appear only when the caller asks for them. `Encoder` takes CPU frames (NV12 or BGRA), converts them with `libswscale` when the encoder needs a different format, and returns packets with times in microseconds. `AudioEncoder` encodes one audio track with `libopus` (48 kHz stereo, 20 ms frames, 128 kbit/s by default). Its packets also have times in microseconds. `ReplayBuffer` keeps these packets in RAM behind a `Mutex`. Each packet has a stream index: video is 0, audio tracks follow. Eviction drops whole video GOPs and keeps at least `buffer_seconds`, so the buffer always starts at a video keyframe. Packets of other streams at or after the new keyframe stay, because a video encoder with delay pushes them before the keyframe. `snapshot()` copies the packet list; the data is shared through `Arc`, so a save does not block the encoder. `save` writes MKV or fragmented MP4 by stream copy with timestamps from 0. It drops audio packets that start before the first video keyframe, and writes the track title (`StreamParams.title`) and the language `und` for audio. `trim` and `mute_tracks` remux a file by stream copy and keep the title and the language; a trim starts at the keyframe at or before the in point.
+
+`shrink` re-encodes a clip to a target size or a CRF (presets: 10 MB Discord, 25 MB, 50 MB, custom MB or CRF; 1 MB is 1 000 000 bytes). For a size target, `plan_bitrate` gives the video bitrate: 97 % of the target, minus the audio, with a floor of 150 kbit/s. A target below the floor is an error (`TargetTooSmall`). The audio tracks stay as stream copies when they use at most a quarter of the budget. Otherwise every track is re-encoded as Opus at 48 kbit/s. No track is dropped. Opus uses VBR, so `shrink` first encodes the audio alone to measure its real size, then sets the video bitrate. `shrink` picks the encoder with `backend::candidates` from the GPU profile. NVENC runs one pass with `rc=vbr` and `multipass=qres`; the slower high-efficiency pass uses `fullres` and preset p7. VA-API runs one pass in VBR mode, because VA-API has no 2-pass mode. The software encoders (tests only) run a real 2-pass with a stats file in a temporary directory. `shrink` decodes with `libavcodec`, writes MP4 (with `faststart`) or MKV, and reports progress from 0.0 to 1.0 through a callback. `shrink` writes to a hidden `.<name>.<pid>.part` file next to the output and renames it on success. On an error or a cancel (`AtomicBool`), it removes only the temporary file, so an existing output stays. `shrink` reads the container frame crop of the input video (for example the AV1 padding rows) and cuts it before scaling, so the output has the displayed size. Each encoder candidate tries its option sets with the Shrink rate control on top. Shrink skips VA-API candidates until the VA-API hardware frames path exists. `shrink::has_encoder(profile, preference)` tells up front whether any candidate can run, and `shrink` fails with `NoEncoder` before it makes a file when none can. `Auto` has no software fallback. The daemon runs Shrink for `Request::Shrink` (`revry shrink <file> --target <MB>`) and writes `<stem>_<N>mb.mp4` next to the input.
 
 ## Capture
 
@@ -52,12 +55,45 @@ The daemon listens on a Unix domain socket. Clients are `revry` and `revry-ui`. 
 - Path: `$XDG_RUNTIME_DIR/revry/daemon.sock`. If the variable is unset, the path is `/tmp/revry-$UID/daemon.sock`. The daemon creates the directory with mode 0700.
 - Frame: a `u32` little-endian length, then a `postcard` payload. The maximum payload is 1 MiB. Both sides reject a larger frame.
 - Requests: `Clip`, `Status`, `Pause`, `Resume`, `Shutdown`.
-- Responses: `Ok`, `Status { buffering, paused, buffer_seconds }`, `Error(String)`.
+- Responses: `Ok`, `Status { buffering, paused, buffer_seconds, drops }`, `Clip(path)`, `Error(String)`. `buffer_seconds` is the content in the buffer now. Both sides use the same version of the enum; there is no version field.
 - The daemon answers each request with one response. One connection can carry many requests.
-- The daemon runs one thread for each client. State is behind a `Mutex`.
+- The daemon runs one thread for each client. State is behind a `Mutex`. `Clip` waits for the save and then answers.
 - At start, the daemon removes an old socket file only if no daemon answers on it. If a daemon answers, the new daemon exits with an error.
 - On SIGINT or SIGTERM, the daemon removes the socket and exits.
 - If the daemon is not running, `revry` prints an error and exits with code 1.
+
+## Daemon
+
+`revry-daemon` owns one `Daemon` value (`crates/revry-daemon/src/lib.rs`), shared by the IPC threads, the controller, the hotkeys and the tray.
+
+Pipeline (`pipeline.rs`), one set of threads for each start:
+
+1. Video source: `CaptureSource` (or, with `--synthetic`, a moving test pattern) sends `CapturedFrame` values over a bounded channel of 3 frames. When the channel is full, the source drops the frame and counts it. Capture never blocks on the encoder.
+2. Video encode: `convert::to_video_frame` turns an SHM frame (BGRA order or NV12) into a `VideoFrame` with no copy. Other 4-byte orders are reordered into BGRA. A DMA-BUF frame makes the capture renegotiate to SHM. The encoder opens on the first frame, from the profile candidates (hardware, or libx264 with `--synthetic`). When the frame size changes, the buffer clears and the encoder opens again. Packets go to the `ReplayBuffer` as stream 0. An AV1 encoder can code a larger picture than requested (`av1_vaapi` codes 1080 rows as 1088). `Encoder` reads the coded size from the AV1 sequence header (extradata, or the first packet) and calls `StreamParams::set_crop(right, bottom)` with the difference. That adds frame-cropping side data and sets the sample aspect ratio to 1:1. The muxer writes the crop as the MKV `PixelCrop*` or the MP4 crop, so players show the requested size.
+3. Audio source: `AudioCapture` (PipeWire), or sine tones with `--synthetic`. Without PipeWire the daemon logs one line and the tracks stay silent.
+4. Audio encode: the `Mixer` makes 20 ms blocks for each track. An `AudioEncoder` for each track pushes Opus packets as streams 1 to 4 (1 and 2 with `audio_split = false`).
+
+Drops are the count of the source and of the capture backend (`Diagnostics::dropped`). The log reports them at most once in 5 s.
+
+On X11, `capture.monitor` (a number from 1) selects the monitor area through RandR (`monitor.rs`). On Wayland the portal dialog selects the monitor, and the daemon logs a warning if the key is set.
+
+Capture modes (config `[capture] mode`):
+
+- `desktop`: the pipeline runs from start.
+- `allowlist`: the controller reads `/proc/*/comm` and `argv[0]` every 2 s. The pipeline runs while a listed app runs (`allowlist::any_running`; the compare ignores case and `.exe`).
+- `manual`: the daemon starts paused.
+
+The controller thread calls `reconcile` every 500 ms. It starts the pipeline when it is not paused, not halted and the mode wants it, and stops it otherwise. `Pipeline::start` runs on a helper thread that `start_pipeline` polls every 100 ms. The poll stops waiting when the stop flag is set or the state no longer wants a pipeline (pause, halt, allowlist app gone). So SIGTERM, Quit and `revry pause` do not wait for an open portal dialog. The helper ends alone and drops its pipeline. A pipeline that failed or stopped by itself restarts with exponential backoff (`backoff.rs`: 2 s, doubled, at most 300 s). The backoff resets only when the new buffer holds min(`buffer_seconds`, 10) s, or when the user resumes. A pipeline that fails sooner keeps the backoff growing. A portal cancel sets `halted`: no start until the user resumes. `StatusInfo.halted` shows it, `revry status` prints it and the tray shows Resume. Pause and Resume call `reconcile` at once.
+
+The daemon keeps the buffer of the last pipeline as `retained`, with the time it was kept. It sets `retained` before the old pipeline stops. A new `retained` never replaces a fresh longer one. `retained` is cleared when the new pipeline is proven (the same min(`buffer_seconds`, 10) s). A clip uses `retained` when the live buffer is empty, so a clip while paused or during a restart still works. When `retained` is older than `buffer_seconds`, a clip ignores it and returns the empty-buffer error. `StatusInfo.buffer_seconds` counts the live buffer only. `retained_seconds` counts a fresh `retained` buffer. `reserve_clip_path` creates the clip file with `create_new`, so two saves at the same time get different names.
+
+A Shrink job runs on its own thread, and the client thread polls it every 100 ms. It sets the job cancel flag when the daemon stops or the client closes the socket (`recv` with `MSG_PEEK` returns 0). `shrink()` then removes its temporary file. On an error, the daemon also removes the output file that `reserve_shrunk_path` made. `shutdown` waits up to 30 s for the active jobs, and a new job after stop is refused.
+
+Desktop parts (not with `--headless`). Each one fails soft with one log line:
+
+- Hotkeys (`hotkey.rs`): on Wayland the `GlobalShortcuts` portal binds `save-clip` with the config key (default `Alt+F10`) as the preferred trigger. On X11 `XGrabKey` grabs the key on the root window. XKB detectable auto-repeat is on, and `PressFilter` triggers once for each physical press. The evdev backend (`hotkey.evdev = true`) reads `/dev/input/event*`. It starts only when the portal and X11 backends fail or the session has neither, so one press never saves two clips. If no backend works, bind `revry clip` in the compositor.
+- Tray (`tray.rs`): `tray-icon` with the `ksni` backend (D-Bus StatusNotifierItem, no GTK). Menu: status line, Save clip, Pause or Resume, Open Revry, Open clips folder, Quit.
+- Save cue (`cue.rs`): a chime that the code synthesizes (two sine tones, 0.2 s), played with `rodio`. An optional desktop notification (`notify = true`) uses `notify-rust`.
 
 ## Why this design
 
