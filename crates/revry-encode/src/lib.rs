@@ -8,6 +8,7 @@ pub mod buffer;
 pub mod encoder;
 pub mod frame;
 pub mod mux;
+pub mod shrink;
 
 use std::fmt;
 use std::sync::OnceLock;
@@ -18,6 +19,10 @@ pub use buffer::{ReplayBuffer, Snapshot};
 pub use encoder::Encoder;
 pub use frame::{EncodedPacket, PixelFormat, Plane, TIME_BASE_DEN, VideoFrame};
 pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, trim};
+pub use shrink::{
+    AudioPlan, BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget,
+    plan_bitrate, shrink,
+};
 
 /// Codec parameters and time base of one stream, for the muxer.
 #[derive(Clone)]

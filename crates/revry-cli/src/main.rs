@@ -49,6 +49,11 @@ fn run(cmd: Cmd) -> Result<(), String> {
             println!("buffering: {}", s.buffering);
             println!("paused: {}", s.paused);
             println!("buffer_seconds: {}", s.buffer_seconds);
+            println!("drops: {}", s.drops);
+            Ok(())
+        }
+        Response::Clip(path) => {
+            println!("{}", path.display());
             Ok(())
         }
         Response::Error(e) => Err(format!("daemon error: {e}")),

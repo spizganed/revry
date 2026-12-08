@@ -1,29 +1,74 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 
-use revry_daemon::{State, bind, serve};
+use clap::Parser;
+use revry_core::Config;
+use revry_daemon::pipeline::SyntheticVideo;
+use revry_daemon::{Daemon, Options, bind, logger, run};
+
+#[derive(Parser)]
+#[command(name = "revry-daemon", version, about = "Revry replay buffer daemon")]
+struct Args {
+    /// Use a synthetic test pattern, sine audio and libx264 (development)
+    #[arg(long)]
+    synthetic: bool,
+    /// Config file (default: $XDG_CONFIG_HOME/revry/config.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Socket path (default: $XDG_RUNTIME_DIR/revry/daemon.sock)
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Replay length in seconds (overrides the config)
+    #[arg(long)]
+    buffer_seconds: Option<u32>,
+    /// Do not start the tray and the hotkeys
+    #[arg(long)]
+    headless: bool,
+}
 
 fn main() -> ExitCode {
-    let path = revry_core::ipc::socket_path();
+    logger::init();
+    let args = Args::parse();
+    let config_path = args.config.unwrap_or_else(revry_core::config::config_path);
+    let config = match Config::load(&config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            log::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = args.socket.unwrap_or_else(revry_core::ipc::socket_path);
     let listener = match bind(&path) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("revry-daemon: cannot bind {}: {e}", path.display());
+            log::error!("cannot bind {}: {e}", path.display());
             return ExitCode::FAILURE;
         }
     };
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         if let Err(e) = signal_hook::flag::register(sig, Arc::clone(&stop)) {
-            eprintln!("revry-daemon: signal handler: {e}");
+            log::error!("signal handler: {e}");
             let _ = std::fs::remove_file(&path);
             return ExitCode::FAILURE;
         }
     }
-    eprintln!("revry-daemon: listening on {}", path.display());
-    serve(&listener, &Arc::new(Mutex::new(State::default())), &stop);
+    let opts = Options {
+        config,
+        synthetic: args.synthetic.then(SyntheticVideo::default),
+        buffer_seconds: args.buffer_seconds,
+        desktop: !args.headless,
+    };
+    let daemon = Daemon::new(&opts, stop);
+    log::info!(
+        "listening on {}, clips go to {}",
+        path.display(),
+        daemon.save_dir().display()
+    );
+    run(&listener, &daemon, opts.desktop);
     let _ = std::fs::remove_file(&path);
-    eprintln!("revry-daemon: stopped");
+    log::info!("stopped");
     ExitCode::SUCCESS
 }

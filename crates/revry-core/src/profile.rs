@@ -92,6 +92,25 @@ impl GpuProfile {
     }
 }
 
+macro_rules! builtin {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../../../profiles/gpus/", $name)))),*]
+    };
+}
+
+/// The files of `profiles/gpus`, sorted by name.
+const BUILTIN: &[(&str, &str)] = builtin!(
+    "amd_rdna1.toml",
+    "amd_rdna2.toml",
+    "amd_rdna3.toml",
+    "amd_rdna4.toml",
+    "intel_qsv.toml",
+    "nvidia_ada.toml",
+    "nvidia_ampere.toml",
+    "nvidia_turing.toml",
+    "nvidia_volta_tu117.toml",
+);
+
 /// A set of loaded profiles.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileSet {
@@ -122,6 +141,18 @@ impl ProfileSet {
             profiles.push(profile);
         }
         Ok(Self { profiles })
+    }
+
+    /// The profiles in `profiles/gpus`, built into the binary.
+    pub fn builtin() -> Self {
+        let profiles = BUILTIN
+            .iter()
+            .map(|(name, text)| {
+                GpuProfile::from_toml(text)
+                    .unwrap_or_else(|e| panic!("built-in profile {name}: {e}"))
+            })
+            .collect();
+        Self { profiles }
     }
 
     pub fn profiles(&self) -> &[GpuProfile] {
@@ -173,6 +204,11 @@ mod tests {
     fn all_profiles_parse() {
         let set = load();
         assert_eq!(set.profiles().len(), 9);
+    }
+
+    #[test]
+    fn builtin_matches_dir() {
+        assert_eq!(ProfileSet::builtin().profiles(), load().profiles());
     }
 
     #[test]

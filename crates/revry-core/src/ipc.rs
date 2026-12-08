@@ -25,9 +25,14 @@ pub enum Request {
 /// The daemon state that `Request::Status` reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
+    /// Capture and encode run and fill the buffer.
     pub buffering: bool,
+    /// The user paused the buffer.
     pub paused: bool,
+    /// Seconds of content in the buffer now.
     pub buffer_seconds: u32,
+    /// Video frames dropped because the encoder was late, since start.
+    pub drops: u64,
 }
 
 /// The daemon answer to a `Request`.
@@ -35,6 +40,8 @@ pub struct StatusInfo {
 pub enum Response {
     Ok,
     Status(StatusInfo),
+    /// The saved clip file.
+    Clip(PathBuf),
     Error(String),
 }
 
@@ -116,11 +123,19 @@ mod tests {
             buffering: true,
             paused: false,
             buffer_seconds: 30,
+            drops: 7,
         });
         buf.clear();
         write_frame(&mut buf, &resp).unwrap();
         let got: Response = read_frame(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(got, resp);
+        let clip = Response::Clip(PathBuf::from("/tmp/Revry_x.mkv"));
+        buf.clear();
+        write_frame(&mut buf, &clip).unwrap();
+        assert_eq!(
+            read_frame::<_, Response>(&mut Cursor::new(&buf)).unwrap(),
+            clip
+        );
         let err = Response::Error("boom".into());
         buf.clear();
         write_frame(&mut buf, &err).unwrap();
