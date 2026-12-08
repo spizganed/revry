@@ -42,6 +42,13 @@ use crate::{EncodeError, init};
 /// Share of the target size the streams may use. The rest is for the
 /// container (index, headers) and for rate control error.
 const SIZE_MARGIN: f64 = 0.97;
+/// A retry aims at this share of the target size. Smaller than
+/// `SIZE_MARGIN`, because the first try already missed.
+const RETRY_MARGIN: f64 = 0.95;
+/// Most extra video encodes after a size target is missed.
+const MAX_RETRIES: usize = 2;
+/// Share of the progress range for each try (first try, then each retry).
+const TRY_SPANS: [(f32, f32); MAX_RETRIES + 1] = [(0.0, 0.7), (0.7, 0.15), (0.85, 0.15)];
 /// Lowest video bitrate in kbit/s. A lower target is an error.
 pub const MIN_VIDEO_KBPS: u32 = 150;
 /// Opus bitrate of one track when the audio does not fit as a copy.
@@ -111,6 +118,11 @@ pub enum ShrinkError {
         min_bytes: u64,
     },
     BadTarget(String),
+    /// The output is still over the target after the retries.
+    TargetMissed {
+        bytes: u64,
+        target_bytes: u64,
+    },
     /// The input has no video stream, or no duration.
     BadInput(String),
     Cancelled,
@@ -126,6 +138,13 @@ impl std::fmt::Display for ShrinkError {
             } => write!(
                 f,
                 "target {target_bytes} bytes is too small, the minimum is {min_bytes} bytes"
+            ),
+            Self::TargetMissed {
+                bytes,
+                target_bytes,
+            } => write!(
+                f,
+                "output is {bytes} bytes, over the target of {target_bytes} bytes"
             ),
             Self::BadTarget(m) => write!(f, "bad target: {m}"),
             Self::BadInput(m) => write!(f, "bad input: {m}"),
@@ -199,6 +218,27 @@ pub fn plan_bitrate(
         target_bytes,
         min_bytes,
     })
+}
+
+/// Video bitrate in kbit/s for a retry after an output of `actual_bytes`
+/// missed `target_bytes`. Pure.
+///
+/// The audio and the container use `audio_kbps` of the bytes and stay the
+/// same. The video part scales so that the whole file lands on
+/// `RETRY_MARGIN` of the target. `None` when the result is below
+/// `MIN_VIDEO_KBPS`.
+fn retry_video_kbps(
+    prev_kbps: u32,
+    target_bytes: u64,
+    actual_bytes: u64,
+    audio_kbps: f64,
+    duration_s: f64,
+) -> Option<u32> {
+    let other = audio_kbps * 1000.0 * duration_s / 8.0;
+    let video = (actual_bytes as f64 - other).max(1.0);
+    let room = target_bytes as f64 * RETRY_MARGIN - other;
+    let kbps = f64::from(prev_kbps) * room / video;
+    (kbps >= f64::from(MIN_VIDEO_KBPS)).then_some(kbps as u32)
 }
 
 /// Video bitrate in kbit/s when the audio uses `audio_kbps`. Pure.
@@ -385,6 +425,8 @@ pub struct ShrinkReport {
     pub output_bytes: u64,
     pub encoder: &'static str,
     pub two_pass: bool,
+    /// Video re-encodes after the output was over the size target.
+    pub retries: u32,
     /// `None` in CRF mode.
     pub plan: Option<BitratePlan>,
 }
@@ -1178,7 +1220,7 @@ fn shrink_inner(
     let probe = scan(input)?;
     let tracks = probe.audio.len();
     let audio_bytes: u64 = probe.audio.iter().map(|&i| probe.bytes[i]).sum();
-    let (rate, audio, plan) = match opts.target {
+    let (mut rate, audio, plan, size) = match opts.target {
         ShrinkTarget::SizeMb(mb) => {
             if !mb.is_finite() || mb <= 0.0 {
                 return Err(ShrinkError::BadTarget(format!("{mb} MB")));
@@ -1186,9 +1228,10 @@ fn shrink_inner(
             let target = (mb * MB) as u64;
             let copy_kbps = audio_bytes as f64 * 8.0 / probe.duration_s / 1000.0;
             let mut plan = plan_bitrate(target, probe.duration_s, copy_kbps, tracks)?;
+            let mut audio_kbps = copy_kbps;
             if let AudioPlan::Opus { kbps_per_track } = plan.audio {
-                let real = measure_opus(input, &probe, kbps_per_track, cancel)?;
-                plan.video_kbps = video_kbps_after_audio(target, probe.duration_s, real)?;
+                audio_kbps = measure_opus(input, &probe, kbps_per_track, cancel)?;
+                plan.video_kbps = video_kbps_after_audio(target, probe.duration_s, audio_kbps)?;
             }
             (
                 Rate::Vbr {
@@ -1196,13 +1239,14 @@ fn shrink_inner(
                 },
                 plan.audio,
                 Some(plan),
+                Some((target, audio_kbps)),
             )
         }
         ShrinkTarget::Crf(c) => {
             if c > 51 {
                 return Err(ShrinkError::BadTarget(format!("CRF {c}")));
             }
-            (Rate::Crf(c), AudioPlan::Copy, None)
+            (Rate::Crf(c), AudioPlan::Copy, None, None)
         }
     };
     let cands = usable(&opts.profile, opts.backend)?;
@@ -1234,8 +1278,8 @@ fn shrink_inner(
         };
         let first_pass = if two_pass { Pass::First } else { Pass::Single };
         // The first option set that opens wins, as in `Encoder::open`.
-        for set in &c.option_sets {
-            let opts_for = |pass| {
+        'sets: for set in &c.option_sets {
+            let opts_for = |rate, pass| {
                 with_rate(
                     set,
                     video_options(
@@ -1249,56 +1293,88 @@ fn shrink_inner(
                     ),
                 )
             };
-            let o1 = opts_for(first_pass);
-            let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt) {
-                Ok(v) => v,
-                Err(e) => {
-                    attempts.push(format!("{} {:?}: {e}", c.encoder, o1));
-                    continue;
-                }
-            };
             let mut prog = Progress {
                 cb: progress,
                 base: 0.0,
-                span: if two_pass { 0.5 } else { 1.0 },
+                span: 1.0,
                 last: 0.0,
             };
-            if two_pass {
-                run_pass(input, &probe, venc, None, audio, fmt, cancel, &mut prog)?;
-                prog.base = 0.5;
-                let o2 = opts_for(Pass::Second);
-                let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt).map_err(|e| {
-                    EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)])
-                })?;
-                run_pass(
-                    input,
-                    &probe,
-                    venc2,
-                    Some((output, opts.container)),
-                    audio,
-                    fmt,
-                    cancel,
-                    &mut prog,
-                )?;
-            } else {
-                run_pass(
-                    input,
-                    &probe,
-                    venc,
-                    Some((output, opts.container)),
-                    audio,
-                    fmt,
-                    cancel,
-                    &mut prog,
-                )?;
+            for (retry, &(base, span)) in TRY_SPANS.iter().enumerate() {
+                let span = if size.is_some() { span } else { 1.0 };
+                let o1 = opts_for(rate, first_pass);
+                let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt) {
+                    Ok(v) => v,
+                    Err(e) if retry == 0 => {
+                        attempts.push(format!("{} {:?}: {e}", c.encoder, o1));
+                        continue 'sets;
+                    }
+                    Err(e) => {
+                        return Err(EncodeError::NoEncoder(vec![format!(
+                            "{} retry: {e}",
+                            c.encoder
+                        )])
+                        .into());
+                    }
+                };
+                prog.base = base;
+                prog.span = if two_pass { span / 2.0 } else { span };
+                if two_pass {
+                    run_pass(input, &probe, venc, None, audio, fmt, cancel, &mut prog)?;
+                    prog.base = base + span / 2.0;
+                    let o2 = opts_for(rate, Pass::Second);
+                    let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt).map_err(|e| {
+                        EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)])
+                    })?;
+                    run_pass(
+                        input,
+                        &probe,
+                        venc2,
+                        Some((output, opts.container)),
+                        audio,
+                        fmt,
+                        cancel,
+                        &mut prog,
+                    )?;
+                } else {
+                    run_pass(
+                        input,
+                        &probe,
+                        venc,
+                        Some((output, opts.container)),
+                        audio,
+                        fmt,
+                        cancel,
+                        &mut prog,
+                    )?;
+                }
+                let output_bytes = std::fs::metadata(output).map_or(0, |m| m.len());
+                // A size target is a hard limit. Encoders overshoot, so
+                // encode the video again with a lower bitrate.
+                if let (Some((target, audio_kbps)), Rate::Vbr { kbps }) = (size, rate)
+                    && output_bytes > target
+                {
+                    let missed = ShrinkError::TargetMissed {
+                        bytes: output_bytes,
+                        target_bytes: target,
+                    };
+                    if retry == MAX_RETRIES {
+                        return Err(missed);
+                    }
+                    let kbps =
+                        retry_video_kbps(kbps, target, output_bytes, audio_kbps, probe.duration_s)
+                            .ok_or(missed)?;
+                    rate = Rate::Vbr { kbps };
+                    continue;
+                }
+                (prog.cb)(1.0);
+                return Ok(ShrinkReport {
+                    output_bytes,
+                    encoder: c.encoder,
+                    two_pass,
+                    retries: retry as u32,
+                    plan,
+                });
             }
-            progress(1.0);
-            return Ok(ShrinkReport {
-                output_bytes: std::fs::metadata(output).map_or(0, |m| m.len()),
-                encoder: c.encoder,
-                two_pass,
-                plan,
-            });
         }
     }
     Err(EncodeError::NoEncoder(attempts).into())
@@ -1319,6 +1395,23 @@ mod tests {
         assert_eq!(ShrinkPreset::Mb25.target(), ShrinkTarget::SizeMb(25.0));
         assert_eq!(ShrinkPreset::Mb50.target(), ShrinkTarget::SizeMb(50.0));
         assert_eq!(ShrinkPreset::CustomCrf(28).target(), ShrinkTarget::Crf(28));
+    }
+
+    #[test]
+    fn retry_bitrate_scales_the_video_part() {
+        // 60 s, 128 kbit/s audio = 960 000 bytes. Target 10 MB.
+        // Video was 4 000 kbit/s = 30 000 000 bytes and gave 10.6 MB.
+        let other = 960_000.0;
+        let actual = 10_600_000;
+        let k = retry_video_kbps(4000, 10_000_000, actual, 128.0, 60.0).unwrap();
+        let expect = 4000.0 * (9_500_000.0 - other) / (actual as f64 - other);
+        assert_eq!(k, expect as u32);
+        assert!(k < 4000);
+        // The new size estimate stays under the target.
+        let est = other + (actual as f64 - other) * f64::from(k) / 4000.0;
+        assert!(est <= 10_000_000.0 * RETRY_MARGIN + 1.0);
+        // Below the floor: no retry.
+        assert_eq!(retry_video_kbps(160, 1_000_000, 2_000_000, 0.0, 60.0), None);
     }
 
     #[test]
