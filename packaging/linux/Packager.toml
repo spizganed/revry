@@ -8,8 +8,8 @@ identifier = "dev.revry.Revry"
 description = "Instant replay clips with hardware encoding."
 authors = ["Revry contributors"]
 category = "Video"
-# TODO before release: add icons (icons = [...]) and a LICENSE file (license-file).
-# Neither exists in the repo yet.
+icons = ["../../assets/icons/hicolor/*.png"]
+license-file = "../../LICENSE"
 out-dir = "../../target/packager"
 formats = ["appimage", "deb"]
 before-packaging-command = ""

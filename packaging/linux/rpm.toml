@@ -13,5 +13,12 @@ assets = [
   { source = "target/release/revry-daemon", dest = "/usr/bin/revry-daemon", mode = "755" },
   { source = "target/release/revry-ui", dest = "/usr/bin/revry-ui", mode = "755" },
   { source = "packaging/linux/revry.desktop", dest = "/usr/share/applications/revry.desktop", mode = "644" },
+  { source = "assets/icons/hicolor/16x16.png", dest = "/usr/share/icons/hicolor/16x16/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/48x48.png", dest = "/usr/share/icons/hicolor/48x48/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/64x64.png", dest = "/usr/share/icons/hicolor/64x64/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/revry.png", mode = "644" },
+  { source = "assets/icons/hicolor/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/revry.png", mode = "644" },
   { source = "packaging/linux/revry-daemon.service", dest = "/usr/lib/systemd/user/revry-daemon.service", mode = "644" },
 ]

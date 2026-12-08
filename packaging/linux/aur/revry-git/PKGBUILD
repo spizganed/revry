@@ -34,6 +34,9 @@ build() {
 package() {
   cd "$pkgname"
   install -Dm755 target/release/revry "$pkgdir/usr/bin/revry"
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/hicolor/${s}x${s}.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/revry.png"
+  done
   install -Dm755 target/release/revry-daemon "$pkgdir/usr/bin/revry-daemon"
   install -Dm755 target/release/revry-ui "$pkgdir/usr/bin/revry-ui"
   install -Dm644 packaging/linux/revry.desktop "$pkgdir/usr/share/applications/revry.desktop"

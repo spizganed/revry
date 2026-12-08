@@ -41,6 +41,14 @@ modules:
       - install -Dm755 target/release/revry-ui /app/bin/revry-ui
       - install -Dm644 packaging/linux/revry.desktop /app/share/applications/dev.revry.Revry.desktop
       - install -Dm644 packaging/linux/flatpak/dev.revry.Revry.metainfo.xml /app/share/metainfo/dev.revry.Revry.metainfo.xml
+      - install -Dm644 assets/icons/hicolor/16x16.png /app/share/icons/hicolor/16x16/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/32x32.png /app/share/icons/hicolor/32x32/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/48x48.png /app/share/icons/hicolor/48x48/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/64x64.png /app/share/icons/hicolor/64x64/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/128x128.png /app/share/icons/hicolor/128x128/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/256x256.png /app/share/icons/hicolor/256x256/apps/dev.revry.Revry.png
+      - install -Dm644 assets/icons/hicolor/512x512.png /app/share/icons/hicolor/512x512/apps/dev.revry.Revry.png
+      - desktop-file-edit --set-icon=dev.revry.Revry /app/share/applications/dev.revry.Revry.desktop
     sources:
       - type: git
         url: https://github.com/spizganed/revry.git
