@@ -21,8 +21,12 @@ const H: u32 = 1080;
 const FPS: u32 = 60;
 const SECONDS: u32 = 5;
 
-/// One GPU test at a time. Concurrent NVENC sessions in one process crashed
-/// inside `libnvcuvid` (SIGSEGV, driver 620), so the tests take turns.
+/// One GPU test at a time. NVIDIA driver bug (620.85, also reported for
+/// 620.70): when the process frees an NVENC session younger than about 2 s
+/// while an other NVENC session is open, a `libnvcuvid` worker thread reads
+/// freed memory (SIGSEGV at `libnvcuvid.so.1+0x1b031`). Plain FFmpeg C code
+/// with two threads shows the same crash. A lock around open and close does
+/// not prevent it, so the tests do not overlap at all.
 static GPU: Mutex<()> = Mutex::new(());
 
 fn gpu() -> MutexGuard<'static, ()> {
