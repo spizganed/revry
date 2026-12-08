@@ -86,8 +86,10 @@ pub fn save(
     octx.write_header_with(container.header_options())?;
     // The muxer sets the stream time bases in the header step.
     let out_tb: Vec<Rational> = octx.streams().map(|s| s.time_base()).collect();
-    let offset = first.pts;
+    let in_tb: Vec<Rational> = streams.iter().map(|s| s.time_base).collect();
+    let offsets = stream_offsets(first.pts, in_tb[first.stream_index], &in_tb);
     for p in &snapshot.packets {
+        let offset = offsets[p.stream_index];
         let mut pkt = ff::Packet::copy(&p.data);
         pkt.set_pts(Some(p.pts - offset));
         pkt.set_dts(Some(p.dts - offset));
@@ -103,6 +105,15 @@ pub fn save(
     Ok(())
 }
 
+/// The start offset in the time base of each stream.
+///
+/// `start` is in `start_tb` (the time base of the first packet). Each
+/// stream gets the same instant in its own time base (`av_rescale_q`), so
+/// a stream with a different time base (audio at 1/48000) stays in sync.
+fn stream_offsets(start: i64, start_tb: Rational, tbs: &[Rational]) -> Vec<i64> {
+    tbs.iter().map(|&tb| start.rescale(start_tb, tb)).collect()
+}
+
 /// Save a snapshot as MKV.
 pub fn save_mkv(
     snapshot: &Snapshot,
@@ -115,8 +126,10 @@ pub fn save_mkv(
 /// What `remux` changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemuxOptions {
-    /// Keep `[in, out)` in nanoseconds. The start moves back to the
-    /// keyframe at or before `in`. Timestamps then start at 0.
+    /// Keep `[in, out)` in nanoseconds. The video start moves back to the
+    /// keyframe at or before `in`. Timestamps then start at that keyframe.
+    /// Other streams keep the packets with pts in `[start, out)`. Without
+    /// a range, all packets of the kept streams are copied unchanged.
     pub range_ns: Option<(i64, i64)>,
     /// Input stream indices to leave out.
     pub drop_streams: Vec<usize>,
@@ -179,6 +192,123 @@ impl DtsFill {
     }
 }
 
+/// Rebases one packet to the output start and writes it.
+fn write_remuxed(
+    octx: &mut format::context::Output,
+    mut pkt: ff::Packet,
+    dts_fill: &mut DtsFill,
+    start_ns: i64,
+    tb: Rational,
+    out_index: Option<usize>,
+    out_tb: &[Rational],
+) -> Result<(), EncodeError> {
+    let Some(o) = out_index else { return Ok(()) };
+    dts_fill.apply(&mut pkt);
+    let off = start_ns.rescale(Rational(1, 1_000_000_000), tb);
+    if let Some(p) = pkt.pts() {
+        pkt.set_pts(Some(p - off));
+    }
+    if let Some(d) = pkt.dts() {
+        pkt.set_dts(Some(d - off));
+    }
+    pkt.rescale_ts(tb, out_tb[o]);
+    pkt.set_stream(o);
+    pkt.set_position(-1);
+    pkt.write_interleaved(octx)?;
+    Ok(())
+}
+
+/// What `remux` does with one input packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Write,
+    /// Keep the packet until the start is known, then ask again.
+    Hold,
+    Skip,
+    /// All kept streams passed the range end.
+    Stop,
+}
+
+/// Packet selection of `remux`. It has no I/O, so unit tests cover it.
+///
+/// - Without a range, all packets of kept streams are written.
+/// - With a range `[in, out)`, the reference stream starts at its first
+///   keyframe (the seek puts it at or before `in`). Its pts sets the start.
+///   The reference stream ends at the first packet with dts at or after
+///   `out`.
+/// - Each other stream is selected by its own timestamps: a packet is
+///   written if `start <= pts < out`. Packets read before the start is known
+///   are held and asked again.
+/// - A stream is done at its first packet with a timestamp at or after
+///   `out`. When all kept streams are done, the selection stops.
+struct Selector {
+    end_ns: Option<i64>,
+    reference: usize,
+    start_ns: Option<i64>,
+    /// For each input stream: dropped, or past the range end.
+    done: Vec<bool>,
+}
+
+impl Selector {
+    fn new(range_ns: Option<(i64, i64)>, reference: usize, kept: &[bool]) -> Self {
+        Self {
+            end_ns: range_ns.map(|(_, b)| b),
+            reference,
+            start_ns: if range_ns.is_some() { None } else { Some(0) },
+            done: kept.iter().map(|k| !k).collect(),
+        }
+    }
+
+    /// The start of the output in ns, once known.
+    fn start_ns(&self) -> Option<i64> {
+        self.start_ns
+    }
+
+    fn pick(&mut self, i: usize, key: bool, pts_ns: Option<i64>, dts_ns: Option<i64>) -> Pick {
+        if self.done.get(i).copied().unwrap_or(true) {
+            return Pick::Skip;
+        }
+        let Some(end) = self.end_ns else {
+            return Pick::Write;
+        };
+        let pick = if i == self.reference {
+            if self.start_ns.is_none() {
+                if !key {
+                    return Pick::Skip;
+                }
+                self.start_ns = Some(pts_ns.or(dts_ns).unwrap_or(0));
+            }
+            // Decode order: a packet with dts before the end can still be
+            // a reference for a frame shown before the end.
+            if dts_ns.or(pts_ns).is_some_and(|t| t >= end) {
+                self.done[i] = true;
+                Pick::Skip
+            } else {
+                Pick::Write
+            }
+        } else {
+            let Some(start) = self.start_ns else {
+                return Pick::Hold;
+            };
+            match pts_ns.or(dts_ns) {
+                Some(t) if t >= end => {
+                    if dts_ns.unwrap_or(t) >= end {
+                        self.done[i] = true;
+                    }
+                    Pick::Skip
+                }
+                Some(t) if t < start => Pick::Skip,
+                _ => Pick::Write,
+            }
+        };
+        if self.done.iter().all(|d| *d) {
+            Pick::Stop
+        } else {
+            pick
+        }
+    }
+}
+
 /// Copy `input` to `output` with stream copy. No re-encode.
 ///
 /// The output container comes from the output extension (`Container::from_path`).
@@ -213,57 +343,52 @@ pub fn remux(input: &Path, output: &Path, opts: &RemuxOptions) -> Result<(), Enc
     octx.write_header_with(container.header_options())?;
     let out_tb: Vec<Rational> = octx.streams().map(|s| s.time_base()).collect();
 
-    let (start_req, end_ns) = match opts.range_ns {
-        Some((a, b)) => {
-            // `seek` uses AV_TIME_BASE (microseconds). FFmpeg-next passes the
-            // range end as the inclusive max, so the demuxer picks the
-            // keyframe at or before the in point.
-            let ts = a / 1000;
-            ictx.seek(ts, ..ts)?;
-            (Some(a), b)
-        }
-        None => (None, i64::MAX),
-    };
-    // Start time in ns. Set at the first reference keyframe.
-    let mut start_ns: Option<i64> = None;
+    if let Some((a, _)) = opts.range_ns {
+        // `seek` uses AV_TIME_BASE (microseconds). FFmpeg-next passes the
+        // range end as the inclusive max, so the demuxer picks the
+        // keyframe at or before the in point.
+        let ts = a / 1000;
+        ictx.seek(ts, ..ts)?;
+    }
+    let kept: Vec<bool> = map.iter().map(Option::is_some).collect();
+    let mut select = Selector::new(opts.range_ns, reference, &kept);
+    // Packets read before the start is known, with their input index.
+    let mut held: Vec<(usize, ff::Packet)> = Vec::new();
 
-    for (ist, mut pkt) in ictx.packets() {
+    for (ist, pkt) in ictx.packets() {
         let i = ist.index();
-        let Some(o) = map[i] else { continue };
         let tb = in_tb[i];
         let pts_ns = pkt.pts().map(|t| to_ns(t, tb));
-        let start = match start_ns {
-            Some(s) => s,
-            None if i == reference && pkt.is_key() => {
-                let s = if start_req.is_some() {
-                    pts_ns.unwrap_or(0)
-                } else {
-                    0
-                };
-                start_ns = Some(s);
-                s
+        let dts_ns = pkt.dts().map(|t| to_ns(t, tb));
+        match select.pick(i, pkt.is_key(), pts_ns, dts_ns) {
+            Pick::Skip => continue,
+            Pick::Stop => break,
+            Pick::Hold => {
+                held.push((i, pkt));
+                continue;
             }
-            None => continue,
-        };
-        if i != reference && pts_ns.is_some_and(|p| p < start || p >= end_ns) {
-            continue;
+            Pick::Write => {}
         }
-        dts_fill[i].apply(&mut pkt);
-        let dts_ns = pkt.dts().map_or(0, |t| to_ns(t, tb));
-        if i == reference && dts_ns >= end_ns {
-            break;
+        let start = select.start_ns().unwrap_or(0);
+        // The first written packet sets the start. Write the held packets
+        // that are in range first.
+        for (hi, hpkt) in std::mem::take(&mut held) {
+            let htb = in_tb[hi];
+            let hpts = hpkt.pts().map(|t| to_ns(t, htb));
+            let hdts = hpkt.dts().map(|t| to_ns(t, htb));
+            if select.pick(hi, hpkt.is_key(), hpts, hdts) == Pick::Write {
+                write_remuxed(
+                    &mut octx,
+                    hpkt,
+                    &mut dts_fill[hi],
+                    start,
+                    htb,
+                    map[hi],
+                    &out_tb,
+                )?;
+            }
         }
-        let off = start.rescale(Rational(1, 1_000_000_000), tb);
-        if let Some(p) = pkt.pts() {
-            pkt.set_pts(Some(p - off));
-        }
-        if let Some(d) = pkt.dts() {
-            pkt.set_dts(Some(d - off));
-        }
-        pkt.rescale_ts(tb, out_tb[o]);
-        pkt.set_stream(o);
-        pkt.set_position(-1);
-        pkt.write_interleaved(&mut octx)?;
+        write_remuxed(&mut octx, pkt, &mut dts_fill[i], start, tb, map[i], &out_tb)?;
     }
     octx.write_trailer()?;
     Ok(())
@@ -294,4 +419,82 @@ pub fn mute_tracks(input: &Path, output: &Path, tracks: &[usize]) -> Result<(), 
             drop_streams: tracks.to_vec(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+
+    #[test]
+    fn offsets_rescale_into_each_time_base() {
+        let us = Rational(1, 1_000_000);
+        let audio = Rational(1, 48_000);
+        // 2.5 s in microseconds.
+        let off = stream_offsets(2_500_000, us, &[us, audio]);
+        assert_eq!(off, vec![2_500_000, 120_000]);
+        // Start from an audio packet: 48000 ticks is 1 s.
+        let off = stream_offsets(48_000, audio, &[us, audio]);
+        assert_eq!(off, vec![1_000_000, 48_000]);
+    }
+
+    #[test]
+    fn mute_copies_audio_before_first_keyframe() {
+        let mut s = Selector::new(None, 0, &[true, true, false]);
+        assert_eq!(s.pick(1, true, Some(0), Some(0)), Pick::Write);
+        assert_eq!(s.pick(0, false, Some(0), Some(0)), Pick::Write);
+        assert_eq!(s.pick(2, true, Some(0), Some(0)), Pick::Skip);
+        assert_eq!(s.pick(1, true, Some(10_000 * MS), None), Pick::Write);
+        assert_eq!(s.start_ns(), Some(0));
+    }
+
+    #[test]
+    fn trim_holds_audio_until_video_keyframe() {
+        let mut s = Selector::new(Some((1000 * MS, 3000 * MS)), 0, &[true, true]);
+        // Audio before the keyframe in demux order.
+        assert_eq!(s.pick(1, true, Some(900 * MS), None), Pick::Hold);
+        assert_eq!(s.pick(1, true, Some(950 * MS), None), Pick::Hold);
+        // Video before its keyframe is skipped.
+        assert_eq!(s.pick(0, false, Some(850 * MS), None), Pick::Skip);
+        assert_eq!(s.pick(0, true, Some(920 * MS), None), Pick::Write);
+        assert_eq!(s.start_ns(), Some(920 * MS));
+        // Held packets asked again: before the start, skip; after, write.
+        assert_eq!(s.pick(1, true, Some(900 * MS), None), Pick::Skip);
+        assert_eq!(s.pick(1, true, Some(950 * MS), None), Pick::Write);
+    }
+
+    #[test]
+    fn trim_keeps_audio_after_video_end() {
+        let mut s = Selector::new(Some((0, 2000 * MS)), 0, &[true, true]);
+        assert_eq!(s.pick(0, true, Some(0), Some(0)), Pick::Write);
+        // Video passes the end first.
+        assert_eq!(
+            s.pick(0, false, Some(2000 * MS), Some(2000 * MS)),
+            Pick::Skip
+        );
+        assert_eq!(
+            s.pick(0, false, Some(2100 * MS), Some(2100 * MS)),
+            Pick::Skip
+        );
+        // In-range audio after the video end is still written.
+        assert_eq!(s.pick(1, true, Some(1990 * MS), None), Pick::Write);
+        // Audio at the end: all streams done.
+        assert_eq!(s.pick(1, true, Some(2000 * MS), None), Pick::Stop);
+    }
+
+    #[test]
+    fn trim_video_reference_frame_before_end_is_written() {
+        let mut s = Selector::new(Some((0, 1000 * MS)), 0, &[true]);
+        assert_eq!(s.pick(0, true, Some(0), Some(0)), Pick::Write);
+        // pts after the end, dts before: other frames may refer to it.
+        assert_eq!(
+            s.pick(0, false, Some(1050 * MS), Some(990 * MS)),
+            Pick::Write
+        );
+        assert_eq!(
+            s.pick(0, false, Some(1000 * MS), Some(1000 * MS)),
+            Pick::Stop
+        );
+    }
 }

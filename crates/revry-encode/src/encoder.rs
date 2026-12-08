@@ -74,10 +74,26 @@ fn open_one(
     // starts at any keyframe decodes from its first frame.
     enc.set_flags(codec::Flags::GLOBAL_HEADER | codec::Flags::CLOSED_GOP);
     let mut dict = Dictionary::new();
-    for (k, v) in options {
+    for (k, v) in &open_options(c.encoder, options) {
         dict.set(k, v);
     }
     enc.open_with(dict)
+}
+
+/// The options to open `encoder` with.
+///
+/// libx265 ignores `AV_CODEC_FLAG_CLOSED_GOP`. For libx265, this function
+/// adds `open-gop=0` to `x265-params`, and keeps the other x265 parameters.
+fn open_options(encoder: &str, options: &EncoderOptions) -> Vec<(&'static str, String)> {
+    let mut out = options.clone();
+    if encoder == "libx265" {
+        match out.iter_mut().find(|(k, _)| *k == "x265-params") {
+            Some((_, v)) if !v.is_empty() => v.push_str(":open-gop=0"),
+            Some((_, v)) => v.push_str("open-gop=0"),
+            None => out.push(("x265-params", "open-gop=0".into())),
+        }
+    }
+    out
 }
 
 impl Encoder {
@@ -238,4 +254,30 @@ fn fill_frame(f: &VideoFrame<'_>) -> Result<frame::Video, EncodeError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libx265_gets_closed_gop_param() {
+        let o: EncoderOptions = vec![("preset", "ultrafast".into())];
+        let got = open_options("libx265", &o);
+        assert!(got.contains(&("x265-params", "open-gop=0".into())));
+        assert!(got.contains(&("preset", "ultrafast".into())));
+
+        let o: EncoderOptions = vec![("x265-params", "log-level=error".into())];
+        assert_eq!(
+            open_options("libx265", &o),
+            vec![("x265-params", "log-level=error:open-gop=0".to_string())]
+        );
+    }
+
+    #[test]
+    fn other_encoders_unchanged() {
+        let o: EncoderOptions = vec![("preset", "ultrafast".into())];
+        assert_eq!(open_options("libx264", &o), o);
+        assert_eq!(open_options("hevc_nvenc", &o), o);
+    }
 }

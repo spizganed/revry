@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, TrySendError};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shm::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ImageFormat, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
 use x11rb::rust_connection::RustConnection;
 
-use crate::CaptureError;
 use crate::diagnostics::{BackendKind, BufferDataType, CapturePath, Diagnostics, PathDecision};
 use crate::frame::{CapturedFrame, FrameData, drm, monotonic_ns};
+use crate::{CaptureError, ErrorSlot, report_error};
 
 /// A screen area in root window coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,19 @@ pub fn clamp_region(region: Region, root_w: u16, root_h: u16) -> Option<Region> 
     })
 }
 
+/// The capture area for a root window of `root_w` x `root_h`: the region,
+/// or the whole root window, clamped to the root window. Called again after
+/// a root size change (RandR), so a region shrinks with the screen.
+pub fn capture_region(region: Option<Region>, root_w: u16, root_h: u16) -> Option<Region> {
+    let full = Region {
+        x: 0,
+        y: 0,
+        width: root_w,
+        height: root_h,
+    };
+    clamp_region(region.unwrap_or(full), root_w, root_h)
+}
+
 /// A shared mapping of a memfd. Unmaps on drop.
 struct Mapping {
     ptr: *mut libc::c_void,
@@ -139,6 +152,8 @@ impl Drop for Mapping {
 /// Values found at start that the capture loop needs.
 struct Target {
     root: Window,
+    /// Root window size at probe time.
+    root_size: (u16, u16),
     region: Region,
     format: u32,
     stride: u32,
@@ -146,6 +161,17 @@ struct Target {
 
 fn x11_err(e: impl std::fmt::Display) -> CaptureError {
     CaptureError::X11(e.to_string())
+}
+
+/// The current root window size. `conn.setup()` keeps the size at connect
+/// time, so this asks the server.
+fn root_size(conn: &RustConnection, root: Window) -> Result<(u16, u16), CaptureError> {
+    let g = conn
+        .get_geometry(root)
+        .map_err(x11_err)?
+        .reply()
+        .map_err(x11_err)?;
+    Ok((g.width, g.height))
 }
 
 fn probe(
@@ -200,13 +226,8 @@ fn probe(
             pixmap.bits_per_pixel
         ))
     })?;
-    let full = Region {
-        x: 0,
-        y: 0,
-        width: screen.width_in_pixels,
-        height: screen.height_in_pixels,
-    };
-    let region = clamp_region(region.unwrap_or(full), full.width, full.height)
+    let (root_w, root_h) = root_size(conn, screen.root)?;
+    let region = capture_region(region, root_w, root_h)
         .ok_or_else(|| CaptureError::X11("capture region is outside the screen".into()))?;
     let stride = image_stride(
         u32::from(region.width),
@@ -216,10 +237,90 @@ fn probe(
     .ok_or_else(|| CaptureError::X11("bad scanline pad".into()))?;
     Ok(Target {
         root: screen.root,
+        root_size: (root_w, root_h),
         region,
         format,
         stride,
     })
+}
+
+/// An SHM segment attached to the X server, and the target it fits.
+struct Session {
+    target: Target,
+    mapping: Mapping,
+    seg: shm::Seg,
+}
+
+impl Session {
+    /// Probes the screen, makes a segment for the region and attaches it.
+    fn attach(
+        conn: &RustConnection,
+        screen_num: usize,
+        region: Option<Region>,
+        diag: &Mutex<Diagnostics>,
+    ) -> Result<Self, CaptureError> {
+        let target = probe(conn, screen_num, region)?;
+        let len = target.stride as usize * usize::from(target.region.height);
+        let (mapping, fd) = Mapping::new(len).map_err(CaptureError::Io)?;
+        let seg = conn.generate_id().map_err(x11_err)?;
+        // The server writes into the segment, so it is not read-only.
+        conn.shm_attach_fd(seg, fd, false)
+            .map_err(x11_err)?
+            .check()
+            .map_err(x11_err)?;
+        if let Ok(mut d) = diag.lock() {
+            d.set_format(
+                None,
+                Some(target.format),
+                u32::from(target.region.width),
+                u32::from(target.region.height),
+                None,
+            );
+            log::info!("X11 capture: {}", d.summary());
+        }
+        Ok(Self {
+            target,
+            mapping,
+            seg,
+        })
+    }
+
+    fn detach(&self, conn: &RustConnection) {
+        let _ = conn.shm_detach(self.seg).map(|c| c.ignore_error());
+        let _ = conn.flush();
+    }
+
+    /// Detaches this segment and attaches a new one for the current screen.
+    fn reattach(
+        &mut self,
+        conn: &RustConnection,
+        screen_num: usize,
+        region: Option<Region>,
+        diag: &Mutex<Diagnostics>,
+    ) -> Result<(), CaptureError> {
+        self.detach(conn);
+        *self = Self::attach(conn, screen_num, region, diag)?;
+        Ok(())
+    }
+
+    fn grab(&self, conn: &RustConnection) -> Result<(), CaptureError> {
+        let r = self.target.region;
+        conn.shm_get_image(
+            self.target.root,
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+            !0,
+            ImageFormat::Z_PIXMAP.into(),
+            self.seg,
+            0,
+        )
+        .map_err(x11_err)?
+        .reply()
+        .map_err(x11_err)?;
+        Ok(())
+    }
 }
 
 /// X11 capture backend.
@@ -227,6 +328,7 @@ pub struct X11Capture {
     fps: u32,
     region: Option<Region>,
     diagnostics: Arc<Mutex<Diagnostics>>,
+    error: ErrorSlot,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -242,6 +344,7 @@ impl X11Capture {
             fps: fps.max(1),
             region,
             diagnostics: Arc::new(Mutex::new(diag)),
+            error: ErrorSlot::default(),
             stop: Arc::new(AtomicBool::new(false)),
             thread: None,
         }
@@ -254,45 +357,51 @@ impl X11Capture {
             .unwrap_or_default()
     }
 
+    /// `true` while the capture thread runs.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// The error that stopped the capture thread, if it stopped by itself.
+    pub fn take_error(&self) -> Option<CaptureError> {
+        crate::take_error(&self.error)
+    }
+
     /// Connects to `$DISPLAY`, attaches the SHM segment and starts the
     /// capture thread.
     pub fn start(&mut self, frames: Sender<CapturedFrame>) -> Result<(), CaptureError> {
-        if self.thread.is_some() {
+        if self.is_running() {
             return Err(CaptureError::AlreadyRunning);
         }
+        // A thread that stopped by itself: join it.
+        self.stop();
+        *self.error.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let (conn, screen_num) = x11rb::connect(None).map_err(x11_err)?;
-        let target = probe(&conn, screen_num, self.region)?;
-        let len = target.stride as usize * usize::from(target.region.height);
-        let (mapping, fd) = Mapping::new(len).map_err(CaptureError::Io)?;
-        let seg = conn.generate_id().map_err(x11_err)?;
-        // The server writes into the segment, so it is not read-only.
-        conn.shm_attach_fd(seg, fd, false)
-            .map_err(x11_err)?
-            .check()
-            .map_err(x11_err)?;
-
-        if let Ok(mut d) = self.diagnostics.lock() {
-            d.set_format(
-                None,
-                Some(target.format),
-                u32::from(target.region.width),
-                u32::from(target.region.height),
-                None,
-            );
-            log::info!("X11 capture: {}", d.summary());
-        }
+        let session = Session::attach(&conn, screen_num, self.region, &self.diagnostics)?;
         self.stop.store(false, Ordering::Relaxed);
         let stop = self.stop.clone();
         let diag = self.diagnostics.clone();
-        let interval = Duration::from_secs(1) / self.fps;
+        let error = self.error.clone();
+        let region = self.region;
+        let fps = self.fps;
         let thread = std::thread::Builder::new()
             .name("revry-capture-x11".into())
             .spawn(move || {
-                capture_loop(
-                    &conn, seg, &mapping, &target, interval, &frames, &stop, &diag,
+                let mut session = session;
+                let res = capture_loop(
+                    &conn,
+                    screen_num,
+                    region,
+                    &mut session,
+                    fps,
+                    &frames,
+                    &stop,
+                    &diag,
                 );
-                let _ = conn.shm_detach(seg).map(|c| c.ignore_error());
-                let _ = conn.flush();
+                session.detach(&conn);
+                if let Err(e) = res {
+                    report_error(&error, e);
+                }
             })
             .map_err(CaptureError::Io)?;
         self.thread = Some(thread);
@@ -307,59 +416,66 @@ impl X11Capture {
     }
 }
 
+/// Runs until `stop`, until the consumer drops the channel (both `Ok`), or
+/// until an error that a new SHM segment does not fix.
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     conn: &RustConnection,
-    seg: shm::Seg,
-    mapping: &Mapping,
-    target: &Target,
-    interval: Duration,
+    screen_num: usize,
+    region: Option<Region>,
+    session: &mut Session,
+    fps: u32,
     frames: &Sender<CapturedFrame>,
     stop: &AtomicBool,
     diag: &Mutex<Diagnostics>,
-) {
-    let r = target.region;
+) -> Result<(), CaptureError> {
     let shm_decision = PathDecision {
         path: CapturePath::Shm,
         reason: "X11 MIT-SHM",
     };
+    let interval = Duration::from_secs(1) / fps;
     let mut deadline = Instant::now();
+    let mut count: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let (sleep, next) = pace(deadline, Instant::now(), interval);
         std::thread::sleep(sleep);
         deadline = next;
 
-        let reply = conn
-            .shm_get_image(
-                target.root,
-                r.x,
-                r.y,
-                r.width,
-                r.height,
-                !0,
-                ImageFormat::Z_PIXMAP.into(),
-                seg,
-                0,
-            )
-            .map_err(x11_err)
-            .and_then(|c| c.reply().map_err(x11_err));
-        if let Err(e) = reply {
-            log::error!("ShmGetImage failed, X11 capture stops: {e}");
-            return;
+        // About once a second, look for a root size change (RandR). A
+        // larger screen gives no ShmGetImage error, so only this check
+        // finds it.
+        if count.is_multiple_of(fps) {
+            let now = root_size(conn, session.target.root)?;
+            if now != session.target.root_size {
+                log::info!(
+                    "X11 root size changed from {:?} to {now:?}; attaching a new segment",
+                    session.target.root_size
+                );
+                session.reattach(conn, screen_num, region, diag)?;
+            }
         }
-        let pts_ns = monotonic_ns();
+        count = count.wrapping_add(1);
+
+        if let Err(e) = session.grab(conn) {
+            // A smaller screen makes the region invalid. Probe again,
+            // attach a new segment and retry once.
+            log::warn!("ShmGetImage failed ({e}); attaching a new segment");
+            session.reattach(conn, screen_num, region, diag)?;
+            session.grab(conn)?;
+        }
+        let t = &session.target;
         let frame = CapturedFrame {
-            width: u32::from(r.width),
-            height: u32::from(r.height),
-            format: target.format,
+            width: u32::from(t.region.width),
+            height: u32::from(t.region.height),
+            format: t.format,
             spa_format: None,
-            pts_ns,
+            pts_ns: monotonic_ns(),
             data: FrameData::Shm {
-                bytes: mapping.bytes().to_vec(),
-                stride: target.stride,
+                bytes: session.mapping.bytes().to_vec(),
+                stride: t.stride,
             },
         };
-        let size = mapping.len as u32;
+        let size = session.mapping.len as u32;
         let sent = frames.try_send(frame);
         if let Ok(mut d) = diag.lock() {
             if d.record_buffer(BufferDataType::MemFd, shm_decision, size) {
@@ -368,10 +484,11 @@ fn capture_loop(
             match sent {
                 Ok(()) => d.frames += 1,
                 Err(TrySendError::Full(_)) => d.dropped += 1,
-                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,5 +558,36 @@ mod tests {
             height: 10,
         };
         assert_eq!(clamp_region(out, 100, 100), None);
+    }
+
+    #[test]
+    fn region_follows_root_resize() {
+        // Whole screen: the region is the new root size.
+        let r = capture_region(None, 1280, 720).unwrap();
+        assert_eq!((r.width, r.height), (1280, 720));
+        // A region on a 1920x1080 screen after a change to 1280x720.
+        let region = Region {
+            x: 1000,
+            y: 600,
+            width: 800,
+            height: 400,
+        };
+        assert_eq!(
+            capture_region(Some(region), 1280, 720),
+            Some(Region {
+                x: 1000,
+                y: 600,
+                width: 280,
+                height: 120
+            })
+        );
+        // The region is now outside the screen: an error for the owner.
+        let gone = Region {
+            x: 1500,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(capture_region(Some(gone), 1280, 720), None);
     }
 }

@@ -9,6 +9,10 @@
 //! Frames go to the consumer over a `crossbeam_channel` sender. Use a
 //! bounded channel: when it is full, the backend drops the frame and does
 //! not block.
+//!
+//! When a backend thread stops by itself (an error), it drops the sender,
+//! so the consumer sees a disconnected channel. The owner then gets the
+//! cause from [`CaptureSource::take_error`] and can call `start` again.
 
 pub mod backend;
 pub mod diagnostics;
@@ -26,6 +30,25 @@ pub use diagnostics::{BackendKind, Diagnostics};
 pub use frame::{CapturedFrame, FrameData};
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// The error of a backend thread that stopped by itself.
+pub(crate) type ErrorSlot = Arc<Mutex<Option<CaptureError>>>;
+
+/// Logs `e` and stores it for the owner. A later error does not replace
+/// the first one.
+pub(crate) fn report_error(slot: &ErrorSlot, e: CaptureError) {
+    log::error!("capture stops: {e}");
+    let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
+    if g.is_none() {
+        *g = Some(e);
+    }
+}
+
+/// Takes the stored error.
+pub(crate) fn take_error(slot: &ErrorSlot) -> Option<CaptureError> {
+    slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
 
 /// Capture errors.
 #[derive(Debug)]
@@ -101,7 +124,8 @@ impl CaptureSource {
         }
     }
 
-    /// Starts the capture. Frames go to `sender` until `stop`.
+    /// Starts the capture. Frames go to `sender` until `stop`, or until the
+    /// backend stops with an error (see [`CaptureSource::take_error`]).
     pub fn start(
         &mut self,
         sender: crossbeam_channel::Sender<CapturedFrame>,
@@ -117,6 +141,22 @@ impl CaptureSource {
         match self {
             Self::Wayland(c) => c.stop(),
             Self::X11(c) => c.stop(),
+        }
+    }
+
+    /// `true` while the backend thread runs.
+    pub fn is_running(&self) -> bool {
+        match self {
+            Self::Wayland(c) => c.is_running(),
+            Self::X11(c) => c.is_running(),
+        }
+    }
+
+    /// The error that stopped the backend thread, if it stopped by itself.
+    pub fn take_error(&self) -> Option<CaptureError> {
+        match self {
+            Self::Wayland(c) => c.take_error(),
+            Self::X11(c) => c.take_error(),
         }
     }
 
@@ -141,5 +181,20 @@ impl CaptureSource {
 impl Drop for CaptureSource {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_slot_keeps_first_error() {
+        let slot = ErrorSlot::default();
+        assert!(take_error(&slot).is_none());
+        report_error(&slot, CaptureError::X11("first".into()));
+        report_error(&slot, CaptureError::X11("second".into()));
+        assert!(matches!(take_error(&slot), Some(CaptureError::X11(m)) if m == "first"));
+        assert!(take_error(&slot).is_none());
     }
 }

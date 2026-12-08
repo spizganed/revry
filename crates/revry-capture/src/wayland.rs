@@ -20,7 +20,6 @@ use spa::param::format::{MediaSubtype, MediaType};
 use spa::param::video::{VideoFlags, VideoInfoRaw};
 use spa::pod::Pod;
 
-use crate::CaptureError;
 use crate::diagnostics::{
     BackendKind, BufferDataType, BufferInfo, CapturePath, Diagnostics, NegotiatedParams,
     select_path, shm_copy_range, spa_to_drm_fourcc,
@@ -28,6 +27,7 @@ use crate::diagnostics::{
 use crate::frame::{CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
 use crate::pw_params;
 use crate::token;
+use crate::{CaptureError, ErrorSlot, report_error};
 
 impl From<ashpd::Error> for CaptureError {
     fn from(e: ashpd::Error) -> Self {
@@ -132,6 +132,7 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
 pub struct WaylandCapture {
     diagnostics: Arc<Mutex<Diagnostics>>,
     import_failed: Arc<AtomicBool>,
+    error: ErrorSlot,
     token_path: Option<PathBuf>,
     cmd: Option<pw::channel::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
@@ -146,6 +147,7 @@ impl WaylandCapture {
         Self {
             diagnostics: Arc::new(Mutex::new(diag)),
             import_failed: Arc::new(AtomicBool::new(false)),
+            error: ErrorSlot::default(),
             token_path: token::restore_token_path(),
             cmd: None,
             thread: None,
@@ -165,20 +167,36 @@ impl WaylandCapture {
         self.import_failed.store(true, Ordering::Relaxed);
     }
 
+    /// `true` while the capture thread runs.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    /// The error that stopped the capture thread, if it stopped by itself.
+    pub fn take_error(&self) -> Option<CaptureError> {
+        crate::take_error(&self.error)
+    }
+
     /// Opens the portal (the user may see a dialog) and starts the stream.
     /// Blocks until the stream connects or the portal fails.
     pub fn start(&mut self, frames: Sender<CapturedFrame>) -> Result<(), CaptureError> {
-        if self.thread.is_some() {
+        if self.is_running() {
             return Err(CaptureError::AlreadyRunning);
         }
+        // A thread that stopped by itself: join it. Its error stays in the
+        // slot until a new start.
+        self.stop();
+        *self.error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.import_failed.store(false, Ordering::Relaxed);
         let (ready_tx, ready_rx) = mpsc::channel();
         let diag = self.diagnostics.clone();
         let import_failed = self.import_failed.clone();
+        let error = self.error.clone();
         let token_path = self.token_path.clone();
         let thread = std::thread::Builder::new()
             .name("revry-capture-wayland".into())
             .spawn(move || {
-                capture_thread(token_path, frames, diag, import_failed, ready_tx);
+                capture_thread(token_path, frames, diag, import_failed, error, ready_tx);
             })
             .map_err(CaptureError::Io)?;
         match ready_rx.recv() {
@@ -221,6 +239,7 @@ fn capture_thread(
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     import_failed: Arc<AtomicBool>,
+    error: ErrorSlot,
     ready: Ready,
 ) {
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -248,9 +267,11 @@ fn capture_thread(
         fd,
     } = portal;
     if let Err(e) = run_stream(fd, node_id, frames, diag, import_failed, &ready) {
-        log::error!("PipeWire stream ended with an error: {e}");
-        // The receiver still waits only if the stream failed before connect.
-        let _ = ready.send(Err(e));
+        // Before connect, `start` waits for the error. After connect, the
+        // receiver is gone: store the error for the owner.
+        if let Err(mpsc::SendError(Err(e))) = ready.send(Err(e)) {
+            report_error(&error, e);
+        }
     }
     if let Err(e) = rt.block_on(session.close()) {
         log::debug!("portal session close failed: {e}");
@@ -264,6 +285,10 @@ struct StreamState {
     params: NegotiatedParams,
     has_format: bool,
     renegotiation_sent: bool,
+    /// The producer accepted the SHM-first formats.
+    shm_accepted: Arc<AtomicBool>,
+    /// The error that ends the stream. `run_stream` returns it.
+    failure: ErrorSlot,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     import_failed: Arc<AtomicBool>,
@@ -301,11 +326,15 @@ fn run_stream(
     )?;
 
     let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
+    let shm_accepted = Arc::new(AtomicBool::new(false));
+    let failure = ErrorSlot::default();
     let state = StreamState {
         info: VideoInfoRaw::default(),
         params: NegotiatedParams::default(),
         has_format: false,
         renegotiation_sent: false,
+        shm_accepted: shm_accepted.clone(),
+        failure: failure.clone(),
         frames,
         diag: diag.clone(),
         import_failed,
@@ -318,8 +347,7 @@ fn run_stream(
         .state_changed(|_, st, old, new| {
             log::info!("PipeWire stream state: {old:?} -> {new:?}");
             if let pw::stream::StreamState::Error(msg) = new {
-                log::error!("PipeWire stream error: {msg}");
-                st.mainloop.quit();
+                fail(st, CaptureError::PipeWire(format!("stream error: {msg}")));
             }
         })
         .param_changed(on_param_changed)
@@ -330,16 +358,29 @@ fn run_stream(
     let reneg_stream = stream.clone();
     let quit_loop = mainloop.clone();
     let reneg_diag = diag;
+    let reneg_failure = failure.clone();
     let _attached = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         Cmd::Stop => quit_loop.quit(),
         Cmd::RenegotiateShm => {
             log::warn!("renegotiating the PipeWire stream with SHM formats first");
-            if let Ok(mut d) = reneg_diag.lock() {
-                d.shm_renegotiated = true;
-            }
             let bytes = pw_params::shm_first_formats();
-            if let Err(e) = reneg_stream.update_params(&mut pods(&bytes)) {
-                log::error!("SHM renegotiation failed: {e}");
+            match reneg_stream.update_params(&mut pods(&bytes)) {
+                // The producer has the new formats. If it keeps a DMA-BUF
+                // format, no new Format param comes, so the state comes
+                // from this result.
+                Ok(()) => {
+                    shm_accepted.store(true, Ordering::Relaxed);
+                    if let Ok(mut d) = reneg_diag.lock() {
+                        d.shm_renegotiated = true;
+                    }
+                }
+                Err(e) => {
+                    report_error(
+                        &reneg_failure,
+                        CaptureError::PipeWire(format!("SHM renegotiation failed: {e}")),
+                    );
+                    quit_loop.quit();
+                }
             }
         }
     });
@@ -356,7 +397,16 @@ fn run_stream(
     }
     mainloop.run();
     let _ = stream.disconnect();
-    Ok(())
+    match crate::take_error(&failure) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Ends the stream with `e`. `run_stream` returns the error.
+fn fail(st: &StreamState, e: CaptureError) {
+    report_error(&st.failure, e);
+    st.mainloop.quit();
 }
 
 fn on_param_changed(
@@ -382,7 +432,6 @@ fn on_param_changed(
     let spa_raw = st.info.format().as_raw();
     let size = st.info.size();
     st.params.modifier = modifier;
-    st.params.shm_renegotiated = st.renegotiation_sent;
     st.has_format = true;
     if let Ok(mut d) = st.diag.lock() {
         d.set_format(
@@ -430,6 +479,7 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
         return;
     }
     st.params.dmabuf_import_failed = st.import_failed.load(Ordering::Relaxed);
+    st.params.shm_renegotiated = st.shm_accepted.load(Ordering::Relaxed);
 
     let raw = *datas[0].as_raw();
     let chunk = datas[0].chunk();
@@ -454,10 +504,22 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
     let size = st.info.size();
     let data = match decision.path {
         CapturePath::Skip => return,
+        CapturePath::Fail => {
+            fail(st, CaptureError::PipeWire(decision.reason.into()));
+            return;
+        }
         CapturePath::RenegotiateShm => {
+            // The loop runs the command after this callback. Until then,
+            // the buffers drop. Then `shm_accepted` is set, or the stream
+            // ends with the error.
             if !st.renegotiation_sent {
                 st.renegotiation_sent = true;
-                let _ = st.cmd.send(Cmd::RenegotiateShm);
+                if st.cmd.send(Cmd::RenegotiateShm).is_err() {
+                    fail(
+                        st,
+                        CaptureError::PipeWire("cannot send the SHM renegotiation".into()),
+                    );
+                }
             }
             return;
         }

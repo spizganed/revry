@@ -11,7 +11,7 @@ Code: `crates/revry-capture`. Status: M1. The code compiles and the unit tests p
 - `x11.rs`: MIT-SHM capture of the root window.
 - `token.rs`: storage of the portal restore token.
 - `backend.rs`: the backend choice.
-- `lib.rs`: `CaptureSource` (`detect`, `start`, `stop`, `diagnostics`, `report_dmabuf_import_failure`).
+- `lib.rs`: `CaptureSource` (`detect`, `start`, `stop`, `is_running`, `take_error`, `diagnostics`, `report_dmabuf_import_failure`).
 
 ## Backend choice
 
@@ -30,6 +30,7 @@ Code: `crates/revry-capture`. Status: M1. The code compiles and the unit tests p
 7. When the format is set, Revry asks for DMA-BUF buffers if the format has a modifier. Else Revry asks for MemFd or MemPtr buffers. Revry also asks for the header metadata to get the PTS.
 8. For each buffer, `select_path` decides the path. Revry copies SHM data out, or duplicates the DMA-BUF fds.
 9. `start` blocks until the stream connects or the portal fails. `stop` quits the PipeWire loop, joins the thread and closes the portal session.
+10. If the stream fails after `start` (a stream error, a failed SHM renegotiation, or a buffer that `select_path` marks `Fail`), the thread stores the error and ends. The frame sender drops, so the consumer sees a disconnected channel. The owner reads the cause with `take_error`. `is_running` is then `false`, and `start` can run again.
 
 ## Fallback rules
 
@@ -42,7 +43,8 @@ Code: `crates/revry-capture`. Status: M1. The code compiles and the unit tests p
   - the format has no modifier,
   - the modifier is `DRM_FORMAT_MOD_INVALID` (the known NVIDIA failure).
 - The renegotiation sends the SHM format first and the DMA-BUF format second. Thus a producer that has only DMA-BUF still negotiates.
-- After one renegotiation, a DMA-BUF buffer passes through. Revry does not renegotiate in a loop.
+- The stream counts as renegotiated when `update_params` with the SHM-first formats returns success. A producer that keeps its DMA-BUF format sends no new Format param, so Revry does not wait for one. If `update_params` fails, the capture stops with an error.
+- After the renegotiation, Revry does not renegotiate again. A usable DMA-BUF buffer (explicit modifier, no import failure) passes through. A DMA-BUF buffer that is still not usable is copied out on the SHM path if PipeWire mapped it (`MAP_BUFFERS`) and the modifier is LINEAR, implicit or missing. Else the capture stops with an error. Revry never sends a frame that it knows is black.
 - Other data types are skipped.
 
 A skipped buffer sends no frame. The consumer keeps the last good frame, so the output does not go black. When the frame channel is full, Revry drops the frame and does not block the PipeWire loop. When the consumer drops the channel, the capture stops.
@@ -57,7 +59,9 @@ A skipped buffer sends no frame. The consumer keeps the last good frame, so the 
 2. Revry finds the root visual and the pixmap format. It supports 32 bits per pixel with 8-bit channels (XRGB8888, ARGB8888, XBGR8888, ABGR8888).
 3. Revry makes a memfd, maps it, and attaches it to the server with `ShmAttachFd`.
 4. A thread calls `ShmGetImage` (ZPixmap) at the set frame rate and copies the image into a `FrameData::Shm` frame. If the thread is late, it does not catch up.
-5. `stop` joins the thread and detaches the segment.
+5. About once a second, the thread reads the root window size (`GetGeometry`). On a change, it probes again, clamps the region to the new size (`capture_region`), and attaches a new segment. If `ShmGetImage` fails, the thread also attaches a new segment and tries once more.
+6. If that does not help, the thread stores the error and ends. The owner sees a disconnected channel, reads the cause with `take_error`, and can call `start` again.
+7. `stop` joins the thread and detaches the segment.
 
 ## Not tested on hardware
 
