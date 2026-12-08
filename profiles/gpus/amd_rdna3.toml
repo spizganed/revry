@@ -1,0 +1,19 @@
+# RX 7000. VA-API H.264, HEVC and AV1.
+# VCN4 pads 1080p AV1 to 1920x1082 or 1920x1088 and writes no crop metadata.
+# The default is HEVC at 1080p until container cropping is verified in M2.
+[architecture]
+vendor = "amd"
+generation = "rdna3"
+min_release_year = 2022
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+rate_control = "cqp"
+cqp_value = 24
+b_frames = 0
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

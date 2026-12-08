@@ -1,0 +1,12 @@
+[package]
+name = "revry-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Revry command-line client (stub)."
+
+[[bin]]
+name = "revry"
+path = "src/main.rs"

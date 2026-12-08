@@ -1,0 +1,12 @@
+[package]
+name = "revry-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Revry core: config, GPU profiles, profile resolver."
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true

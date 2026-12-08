@@ -1,0 +1,25 @@
+# RTX 30xx.
+[architecture]
+vendor = "nvidia"
+generation = "ampere"
+min_release_year = 2020
+# PCI IDs are for overrides and quirks only.
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+# NVENC constant QP disables multiPass. For two_pass = "quarter_res",
+# use rate_control = "vbr", target_quality = 22, average_bitrate = 0.
+rate_control = "cqp"
+cqp_value = 22
+nvenc_preset = "p5"
+two_pass = "disabled"
+spatial_aq = true
+temporal_aq = true
+# The runtime clamps this to NV_ENC_CAPS_NUM_MAX_BFRAMES.
+b_frames = 2
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

@@ -1,0 +1,18 @@
+# Intel QuickSync through VA-API (iHD).
+# AV1 encode exists only on Arc. Use codec = "av1" for Arc only after a probe.
+[architecture]
+vendor = "intel"
+generation = "qsv"
+min_release_year = 2022
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+rate_control = "cqp"
+cqp_value = 24
+b_frames = 0
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

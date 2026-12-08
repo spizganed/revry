@@ -1,0 +1,19 @@
+# RX 9000. VA-API H.264, HEVC and AV1.
+# The encoder must probe VA-API config attributes and fall back to minimal options.
+# The default stays HEVC until AV1 is verified on this generation.
+[architecture]
+vendor = "amd"
+generation = "rdna4"
+min_release_year = 2025
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+rate_control = "cqp"
+cqp_value = 24
+b_frames = 0
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

@@ -1,0 +1,17 @@
+# RX 5000. VA-API H.264 and HEVC (8-bit and 10-bit). No AV1.
+[architecture]
+vendor = "amd"
+generation = "rdna1"
+min_release_year = 2019
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+rate_control = "cqp"
+cqp_value = 24
+b_frames = 0
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

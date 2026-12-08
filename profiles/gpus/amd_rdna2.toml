@@ -1,0 +1,17 @@
+# RX 6000. VA-API H.264 and HEVC. No AV1. RX 6400 and RX 6500 XT have no hardware encoder.
+[architecture]
+vendor = "amd"
+generation = "rdna2"
+min_release_year = 2020
+pci_id_overrides = []
+
+[recommended]
+codec = "hevc"
+rate_control = "cqp"
+cqp_value = 24
+b_frames = 0
+keyframe_interval_sec = 2
+max_resolution = "1440p"
+fps = 60
+buffer_seconds = 60
+buffer_storage = "ram"

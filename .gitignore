@@ -1,0 +1,13 @@
+/target/
+/local/
+
+# Secrets and local config. Keep them in /local/ or outside the repo.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+rclone.conf
+**/client_secret*.json
+credentials*.json

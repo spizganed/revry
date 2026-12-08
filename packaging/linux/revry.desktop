@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Revry
+Comment=Instant replay clips with hardware encoding
+Exec=revry ui
+Icon=revry
+Terminal=false
+Categories=AudioVideo;Video;Recorder;

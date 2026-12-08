@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Revry GPU profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["architecture", "recommended"],
+  "properties": {
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vendor", "generation"],
+      "properties": {
+        "vendor": { "enum": ["nvidia", "amd", "intel"] },
+        "generation": { "type": "string" },
+        "min_release_year": { "type": "integer" },
+        "pci_id_overrides": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-f]{4}:[0-9a-f]{4}$" }
+        }
+      }
+    },
+    "recommended": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["codec", "rate_control", "b_frames", "keyframe_interval_sec", "max_resolution", "fps", "buffer_seconds", "buffer_storage"],
+      "properties": {
+        "codec": { "enum": ["h264", "hevc", "av1"] },
+        "rate_control": { "enum": ["cqp", "vbr", "cbr"] },
+        "cqp_value": { "type": "integer" },
+        "target_quality": { "type": "integer" },
+        "average_bitrate": { "type": "integer" },
+        "nvenc_preset": { "type": "string" },
+        "two_pass": { "enum": ["disabled", "quarter_res", "full_res"] },
+        "spatial_aq": { "type": "boolean" },
+        "temporal_aq": { "type": "boolean" },
+        "b_frames": { "type": "integer", "minimum": 0 },
+        "keyframe_interval_sec": { "type": "integer", "minimum": 1 },
+        "max_resolution": { "enum": ["1080p", "1440p", "4k"] },
+        "fps": { "type": "integer" },
+        "buffer_seconds": { "type": "integer" },
+        "buffer_storage": { "enum": ["ram", "disk"] }
+      }
+    }
+  }
+}
