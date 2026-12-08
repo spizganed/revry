@@ -49,6 +49,7 @@ jobs:
           mkdir -p "dist/$d"
           cp target/release/revry target/release/revry-daemon target/release/revry-ui "dist/$d/"
           cp packaging/linux/revry.desktop packaging/linux/revry-daemon.service "dist/$d/"
+          cp -r assets/icons "dist/$d/icons"
           tar -C "dist/$d" -czf "dist/$d.tar.gz" .
       - name: Checksums
         run: |
