@@ -1,0 +1,62 @@
+name: release
+
+# Runs only on a version tag. It never runs on a push to a branch.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Ubuntu 26.04 ships FFmpeg 8 (libavcodec 62). See docs/adr/005-linux-packaging.md.
+    container: ubuntu:26.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - name: Install system packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config clang libclang-dev \
+            file rpm desktop-file-utils xz-utils \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libswresample-dev libavfilter-dev libavdevice-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libdrm-dev \
+            libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install packagers
+        run: cargo install --locked cargo-packager cargo-generate-rpm
+      - name: Build
+        run: cargo build --release --locked -p revry-cli -p revry-daemon -p revry-ui
+      - name: Package AppImage and deb
+        run: cargo packager --release --config packaging/linux/Packager.toml
+      - name: Package rpm
+        run: |
+          cargo generate-rpm -p crates/revry-cli \
+            --metadata-overwrite packaging/linux/rpm.toml#package.metadata.generate-rpm
+      - name: Package tarball (for the AUR revry-bin package)
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          d="revry-$ver-x86_64-linux"
+          mkdir -p "dist/$d"
+          cp target/release/revry target/release/revry-daemon target/release/revry-ui "dist/$d/"
+          cp packaging/linux/revry.desktop packaging/linux/revry-daemon.service "dist/$d/"
+          tar -C "dist/$d" -czf "dist/$d.tar.gz" .
+      - name: Checksums
+        run: |
+          mkdir -p out
+          cp dist/*.tar.gz target/packager/*.AppImage target/packager/*.deb \
+             target/generate-rpm/*.rpm out/
+          cd out && sha256sum * > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          draft: true

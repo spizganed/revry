@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name={{product_name}}
+Comment=Instant replay clips with hardware encoding
+Exec={{exec}} ui
+Icon={{icon}}
+Terminal=false
+Categories=AudioVideo;Video;Recorder;

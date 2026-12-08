@@ -119,6 +119,7 @@ impl Encoder {
                         let params = StreamParams {
                             parameters: codec::Parameters::from(&enc),
                             time_base: Rational(1, TIME_BASE_DEN),
+                            title: None,
                         };
                         return Ok(Self {
                             enc,

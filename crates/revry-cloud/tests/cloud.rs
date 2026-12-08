@@ -1,0 +1,238 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use revry_cloud::{
+    CloudError, NasForm, NasKind, NasSecret, OAuthCredentials, OAuthProvider, Progress, Question,
+    Rclone, parse_progress_line,
+};
+
+fn fake() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rclone.sh")
+}
+
+fn setup() -> (tempfile::TempDir, Rclone) {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = Rclone::new(fake(), dir.path().join("revry/rclone.conf")).unwrap();
+    (dir, rc)
+}
+
+fn calls(dir: &tempfile::TempDir) -> String {
+    fs::read_to_string(dir.path().join("revry/calls.log")).unwrap_or_default()
+}
+
+#[test]
+fn config_file_is_private() {
+    let (_d, rc) = setup();
+    let mode = fs::metadata(rc.config_file()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn oauth_dropbox_walks_state_machine_and_exposes_url() {
+    let (d, rc) = setup();
+    let mut urls = Vec::new();
+    let remote = rc
+        .connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |u| urls.push(u.to_string()),
+        )
+        .unwrap();
+    assert_eq!(remote, "revry_dropbox");
+    assert_eq!(urls, vec!["http://127.0.0.1:53682/auth?state=abc123"]);
+    let log = calls(&d);
+    assert!(log.contains("config create revry_dropbox dropbox --non-interactive"));
+    assert!(log.contains(
+        "config update revry_dropbox --continue --state *oauth-islocal,,, --result true --non-interactive"
+    ));
+}
+
+#[test]
+fn oauth_onedrive_answers_follow_up_question_with_default() {
+    let (d, rc) = setup();
+    rc.connect_oauth(
+        OAuthProvider::OneDrive,
+        &OAuthCredentials::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(calls(&d).contains("--state *choose,,, --result onedrive"));
+}
+
+#[test]
+fn drive_without_credentials_is_a_clear_error() {
+    let (d, rc) = setup();
+    let err = rc
+        .connect_oauth(
+            OAuthProvider::Drive,
+            &OAuthCredentials::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(matches!(err, CloudError::DriveCredentialsRequired));
+    assert!(err.to_string().contains("client ID"));
+    assert!(calls(&d).is_empty(), "rclone must not run");
+}
+
+#[test]
+fn drive_with_credentials_passes_them_to_create() {
+    let (d, rc) = setup();
+    let creds = OAuthCredentials {
+        client_id: Some("my-id".into()),
+        client_secret: Some("my-secret".into()),
+    };
+    rc.connect_oauth(OAuthProvider::Drive, &creds, &mut |_| {})
+        .unwrap();
+    let log = calls(&d);
+    assert!(log.contains("client_id=my-id client_secret=my-secret"));
+    assert!(!format!("{creds:?}").contains("my-secret"));
+}
+
+#[test]
+fn oauth_timeout_kills_nothing_when_fast_enough() {
+    let (_d, rc) = setup();
+    let rc = rc.with_oauth_timeout(Duration::from_secs(10));
+    assert!(
+        rc.connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |_| {}
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn question_answers() {
+    let q = Question::parse(
+        r#"{"State":"s","Option":{"Name":"config_is_local","DefaultStr":"true"},"Error":"","Result":""}"#,
+    )
+    .unwrap();
+    assert_eq!(q.answer().unwrap(), "true");
+    let q = Question::parse(
+        r#"{"State":"s","Option":{"Name":"pick","DefaultStr":"","Examples":[{"Value":"a"},{"Value":"b"}]},"Error":""}"#,
+    )
+    .unwrap();
+    assert_eq!(q.answer().unwrap(), "a");
+    let q = Question::parse(
+        r#"{"State":"s","Option":{"Name":"config_token","DefaultStr":""},"Error":""}"#,
+    )
+    .unwrap();
+    assert!(matches!(q.answer(), Err(CloudError::OAuth(_))));
+    let q = Question::parse(r#"{"State":"","Option":null,"Error":"","Result":""}"#).unwrap();
+    assert!(q.is_done());
+}
+
+#[test]
+fn sftp_password_is_obscured_and_never_plain() {
+    let (d, rc) = setup();
+    let form = NasForm {
+        kind: NasKind::Sftp,
+        host: "nas.lan".into(),
+        user: "me".into(),
+        secret: NasSecret::Password("hunter2".into()),
+        path: "clips".into(),
+    };
+    let remote = rc.add_nas(&form).unwrap();
+    assert_eq!(remote, "revry_sftp");
+    let log = calls(&d);
+    assert!(log.contains("obscure"));
+    // The fake obscure is rot13: hunter2 becomes uhagre2.
+    assert!(log.contains("pass=uhagre2"));
+    assert!(!log.contains("hunter2"));
+    assert!(log.contains("host=nas.lan user=me"));
+    assert!(!format!("{form:?}").contains("hunter2"));
+}
+
+#[test]
+fn sftp_key_file_skips_obscure() {
+    let (d, rc) = setup();
+    let form = NasForm {
+        kind: NasKind::Sftp,
+        host: "nas.lan".into(),
+        user: "me".into(),
+        secret: NasSecret::KeyFile("/home/me/.ssh/id_ed25519".into()),
+        path: String::new(),
+    };
+    rc.add_nas(&form).unwrap();
+    let log = calls(&d);
+    assert!(!log.contains("obscure"));
+    assert!(log.contains("key_file=/home/me/.ssh/id_ed25519"));
+}
+
+#[test]
+fn webdav_smb_and_s3_params() {
+    let (d, rc) = setup();
+    let mk = |kind, host: &str| NasForm {
+        kind,
+        host: host.into(),
+        user: "u".into(),
+        secret: NasSecret::Password("abc".into()),
+        path: "p".into(),
+    };
+    rc.add_nas(&mk(NasKind::WebDav, "https://dav.lan")).unwrap();
+    rc.add_nas(&mk(NasKind::Smb, "smb.lan")).unwrap();
+    rc.add_nas(&mk(NasKind::S3, "https://s3.lan")).unwrap();
+    let log = calls(&d);
+    assert!(log.contains("webdav url=https://dav.lan vendor=other user=u pass=nop"));
+    assert!(log.contains("smb host=smb.lan user=u pass=nop"));
+    assert!(log.contains(
+        "s3 provider=Other endpoint=https://s3.lan access_key_id=u secret_access_key=abc"
+    ));
+}
+
+#[test]
+fn test_connection_ok_and_fail() {
+    let (_d, rc) = setup();
+    rc.test_connection("revry_sftp", "clips", Duration::from_secs(5))
+        .unwrap();
+    let err = rc
+        .test_connection("revry_bad", "", Duration::from_secs(5))
+        .unwrap_err();
+    match err {
+        CloudError::Rclone { code, message } => {
+            assert_eq!(code, Some(3));
+            assert!(message.contains("connection refused"));
+        }
+        e => panic!("wrong error: {e}"),
+    }
+}
+
+#[test]
+fn upload_reports_progress() {
+    let (d, rc) = setup();
+    let file = d.path().join("clip.mkv");
+    fs::write(&file, b"x").unwrap();
+    let mut seen: Vec<Progress> = Vec::new();
+    rc.upload(&file, "revry_dropbox", "/Revry/", &mut |p| seen.push(p))
+        .unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].percent(), 50);
+    assert_eq!(seen[0].eta_secs, Some(2));
+    assert_eq!(seen[1].percent(), 100);
+    assert_eq!(seen[1].eta_secs, None);
+    assert!(calls(&d).contains("copyto revry_dropbox:Revry/clip.mkv"));
+}
+
+#[test]
+fn upload_failure_reports_rclone_error() {
+    let (d, rc) = setup();
+    let file = d.path().join("fail.mkv");
+    fs::write(&file, b"x").unwrap();
+    let err = rc.upload(&file, "r", "", &mut |_| {}).unwrap_err();
+    assert!(err.to_string().contains("permission denied"));
+}
+
+#[test]
+fn progress_line_parsing() {
+    assert!(parse_progress_line("not json").is_none());
+    assert!(parse_progress_line(r#"{"level":"info","msg":"x"}"#).is_none());
+    let p = parse_progress_line(r#"{"stats":{"bytes":10,"totalBytes":40,"speed":5.5,"eta":null}}"#)
+        .unwrap();
+    assert_eq!(p.percent(), 25);
+    assert_eq!(p.eta_secs, None);
+    let z = parse_progress_line(r#"{"stats":{"bytes":0,"totalBytes":0}}"#).unwrap();
+    assert_eq!(z.percent(), 0);
+}

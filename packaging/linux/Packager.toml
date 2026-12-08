@@ -1,0 +1,29 @@
+# cargo-packager config: AppImage and .deb.
+# Run from the repo root after `cargo build --release`:
+#   cargo packager --release --config packaging/linux/Packager.toml
+name = "revry"
+product-name = "Revry"
+version = "0.1.0"
+identifier = "dev.revry.Revry"
+description = "Instant replay clips with hardware encoding."
+authors = ["Revry contributors"]
+category = "Video"
+# TODO before release: add icons (icons = [...]) and a LICENSE file (license-file).
+# Neither exists in the repo yet.
+out-dir = "../../target/packager"
+formats = ["appimage", "deb"]
+before-packaging-command = ""
+
+binaries = [
+  { path = "revry", main = true },
+  { path = "revry-daemon" },
+  { path = "revry-ui" },
+]
+binaries-dir = "../../target/release"
+
+[deb]
+# Ubuntu 26.04 names. FFmpeg 8 is libavcodec62.
+depends = ["libavcodec62", "libavformat62", "libswscale9", "libpipewire-0.3-0t64", "libva2", "xdg-desktop-portal"]
+section = "video"
+desktop-template = "desktop.in"
+files = { "usr/lib/systemd/user/revry-daemon.service" = "revry-daemon.service" }

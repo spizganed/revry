@@ -1,0 +1,17 @@
+# cargo-generate-rpm metadata. Passed with --metadata-overwrite so no crate Cargo.toml changes.
+#   cargo generate-rpm -p crates/revry-cli \
+#     --metadata-overwrite packaging/linux/rpm.toml#package.metadata.generate-rpm
+[package.metadata.generate-rpm]
+name = "revry"
+summary = "Instant replay clips with hardware encoding"
+license = "MIT"
+url = "https://github.com/spizganed/revry"
+# Shared library requires come from the ELF files (libavcodec.so.62, libpipewire-0.3, libva).
+auto-req = "auto"
+assets = [
+  { source = "target/release/revry", dest = "/usr/bin/revry", mode = "755" },
+  { source = "target/release/revry-daemon", dest = "/usr/bin/revry-daemon", mode = "755" },
+  { source = "target/release/revry-ui", dest = "/usr/bin/revry-ui", mode = "755" },
+  { source = "packaging/linux/revry.desktop", dest = "/usr/share/applications/revry.desktop", mode = "644" },
+  { source = "packaging/linux/revry-daemon.service", dest = "/usr/lib/systemd/user/revry-daemon.service", mode = "644" },
+]

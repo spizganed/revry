@@ -1,0 +1,50 @@
+app-id: dev.revry.Revry
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm20
+command: revry-ui
+add-extensions:
+  # FFmpeg with NVENC and VA-API encoders. The base runtime ffmpeg is decode only.
+  org.freedesktop.Platform.ffmpeg-full:
+    directory: lib/ffmpeg
+    version: '25.08'
+    add-ld-path: .
+finish-args:
+  - --share=ipc
+  - --share=network            # rclone upload only
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri               # VA-API and NVENC
+  # Screen capture uses the ScreenCast portal. The portal hands over a PipeWire fd,
+  # so video needs no PipeWire socket. Per-app audio capture needs the PipeWire
+  # socket to list and connect to app nodes.
+  - --filesystem=xdg-run/pipewire-0
+  - --socket=pulseaudio        # save chime
+  - --filesystem=xdg-videos/Revry:create
+  - --talk-name=org.kde.StatusNotifierWatcher   # tray
+  - --talk-name=org.freedesktop.Notifications
+modules:
+  - name: revry
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin
+      env:
+        CARGO_HOME: /run/build/revry/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --locked -p revry-cli -p revry-daemon -p revry-ui
+      - install -Dm755 target/release/revry /app/bin/revry
+      - install -Dm755 target/release/revry-daemon /app/bin/revry-daemon
+      - install -Dm755 target/release/revry-ui /app/bin/revry-ui
+      - install -Dm644 packaging/linux/revry.desktop /app/share/applications/dev.revry.Revry.desktop
+      - install -Dm644 packaging/linux/flatpak/dev.revry.Revry.metainfo.xml /app/share/metainfo/dev.revry.Revry.metainfo.xml
+    sources:
+      - type: git
+        url: https://github.com/spizganed/revry.git
+        tag: v0.1.0
+      # Flathub needs vendored crates: generate with flatpak-cargo-generator.py
+      # into cargo-sources.json from Cargo.lock at release time.
+      - cargo-sources.json

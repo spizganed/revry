@@ -87,11 +87,28 @@ impl ReplayBuffer {
             .position(|p| self.is_ref_key(p))
             .map(|i| i + 1)
         {
-            if g.newest_end - g.packets[next].pts < self.keep {
+            let start = g.packets[next].pts;
+            if g.newest_end - start < self.keep {
                 break;
             }
-            let dropped: usize = g.packets.drain(..next).map(|p| p.data.len()).sum();
-            g.bytes -= dropped;
+            // A video encoder with delay pushes the keyframe after audio
+            // of the same time. Other streams thus keep their packets at
+            // or after the new start.
+            let old: Vec<EncodedPacket> = g.packets.drain(..next).collect();
+            let mut kept = Vec::new();
+            for p in old {
+                if p.stream_index != self.reference_stream && p.pts >= start {
+                    kept.push(p);
+                } else {
+                    g.bytes -= p.data.len();
+                }
+            }
+            // The keyframe stays first. The muxer interleaves by time.
+            let key = g.packets.pop_front().expect("keyframe at the front");
+            for p in kept.into_iter().rev() {
+                g.packets.push_front(p);
+            }
+            g.packets.push_front(key);
         }
     }
 
@@ -202,6 +219,25 @@ mod tests {
         assert!(s.packets[0].keyframe);
         let first = s.packets[0].pts;
         assert!(s.packets.iter().all(|p| p.pts >= first));
+    }
+
+    #[test]
+    fn audio_before_delayed_keyframe_stays() {
+        let buf = ReplayBuffer::new(1, 0);
+        // Video packets come out 5 frames after the audio of the same time.
+        for i in 0..300 {
+            buf.push(pkt(1, i + 5, true, 10));
+            buf.push(pkt(0, i, i % 30 == 0, 100));
+        }
+        let s = buf.snapshot();
+        assert_eq!(s.packets[0].stream_index, 0);
+        assert!(s.packets[0].keyframe);
+        let start = s.packets[0].pts;
+        let first_audio = s.packets.iter().find(|p| p.stream_index == 1).unwrap().pts;
+        assert_eq!(first_audio, start);
+        assert!(s.packets.iter().all(|p| p.pts >= start));
+        let bytes: usize = s.packets.iter().map(|p| p.data.len()).sum();
+        assert_eq!(buf.bytes(), bytes);
     }
 
     #[test]

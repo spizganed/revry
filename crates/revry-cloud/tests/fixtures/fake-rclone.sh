@@ -1,0 +1,82 @@
+#!/bin/sh
+# Fake rclone for tests. Prints canned JSON. Needs no network.
+# Usage: fake-rclone.sh --config <file> <command...>
+# It logs its arguments to calls.log next to the config file.
+[ "$1" = "--config" ] || { echo "missing --config" >&2; exit 2; }
+cfg="$2"
+shift 2
+log="$(dirname "$cfg")/calls.log"
+done_json='{"State":"","Option":null,"Error":"","Result":""}'
+
+case "$1 $2" in
+"obscure -")
+  # rot13 stands in for the real obscure. The input comes from stdin only.
+  echo "obscure" >>"$log"
+  read -r plain
+  printf '%s\n' "$plain" | tr 'a-zA-Z' 'n-za-mN-ZA-M'
+  ;;
+"config delete")
+  echo "$*" >>"$log"
+  ;;
+"config create")
+  echo "$*" >>"$log"
+  case "$4" in
+  drive|dropbox|onedrive)
+    cat <<JSON
+{"State":"*oauth-islocal,,,","Option":{"Name":"config_is_local","Default":true,"DefaultStr":"true","Examples":[{"Value":"true","Help":"Yes"},{"Value":"false","Help":"No"}],"Type":"bool"},"Error":"","Result":""}
+JSON
+    ;;
+  *) echo "$done_json" ;;
+  esac
+  ;;
+"config update")
+  echo "$*" >>"$log"
+  remote="$3"
+  state=""; result=""; prev=""
+  for a in "$@"; do
+    [ "$prev" = "--state" ] && state="$a"
+    [ "$prev" = "--result" ] && result="$a"
+    prev="$a"
+  done
+  case "$state" in
+  "*oauth-islocal,,,")
+    if [ "$result" = "true" ]; then
+      echo "2026/12/08 03:38:03 NOTICE: If your browser doesn't open automatically go to the following link: http://127.0.0.1:53682/auth?state=abc123" >&2
+      echo "2026/12/08 03:38:03 NOTICE: Waiting for code..." >&2
+      sleep 0.2
+      if [ "$remote" = "revry_onedrive" ]; then
+        cat <<JSON
+{"State":"*choose,,,","Option":{"Name":"config_type","Default":"onedrive","DefaultStr":"onedrive","Examples":[{"Value":"onedrive","Help":"OneDrive Personal or Business"}],"Type":"string"},"Error":"","Result":""}
+JSON
+      else
+        echo "$done_json"
+      fi
+    else
+      cat <<JSON
+{"State":"*oauth-authorize,,,","Option":{"Name":"config_token","Default":"","DefaultStr":"","Type":"string"},"Error":"","Result":""}
+JSON
+    fi
+    ;;
+  *) echo "$done_json" ;;
+  esac
+  ;;
+"lsd "*)
+  case "$2" in
+  *bad*) echo "Failed to lsd: connection refused" >&2; exit 3 ;;
+  *) echo "          -1 2026-12-08 00:00:00        -1 clips" ;;
+  esac
+  ;;
+"copyto "*)
+  case "$2" in
+  *fail*)
+    echo '{"level":"error","msg":"permission denied","source":"x"}' >&2
+    exit 1
+    ;;
+  esac
+  echo "copyto $3" >>"$log"
+  echo '{"level":"info","msg":"start","source":"x"}' >&2
+  echo '{"level":"info","msg":"stats","stats":{"bytes":500,"totalBytes":1000,"speed":250.5,"eta":2}}' >&2
+  echo '{"level":"info","msg":"stats","stats":{"bytes":1000,"totalBytes":1000,"speed":300.0,"eta":null}}' >&2
+  ;;
+*) echo "unexpected: $*" >&2; exit 2 ;;
+esac

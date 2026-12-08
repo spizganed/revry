@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.revry.Revry</id>
+  <name>Revry</name>
+  <summary>Instant replay clips with hardware encoding</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <launchable type="desktop-id">dev.revry.Revry.desktop</launchable>
+  <url type="homepage">https://github.com/spizganed/revry</url>
+  <description>
+    <p>Revry keeps the last minutes of your screen in memory. Press a hotkey to save a clip. It uses NVENC or VA-API, so it costs little CPU.</p>
+  </description>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-08"/>
+  </releases>
+</component>

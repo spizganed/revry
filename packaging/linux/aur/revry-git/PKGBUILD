@@ -1,0 +1,41 @@
+# Maintainer: Revry contributors
+pkgname=revry-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Instant replay clips with hardware encoding (git build)'
+arch=('x86_64')
+url='https://github.com/spizganed/revry'
+license=('MIT')
+depends=('ffmpeg>=8' 'pipewire' 'libva' 'xdg-desktop-portal')
+makedepends=('git' 'rust>=1.92' 'clang' 'pkgconf')
+optdepends=('rclone: upload to cloud or NAS')
+provides=('revry')
+conflicts=('revry' 'revry-bin')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgname"
+  git describe --long --tags --match 'v*' 2>/dev/null | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
+    || printf '0.1.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen -p revry-cli -p revry-daemon -p revry-ui
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/revry "$pkgdir/usr/bin/revry"
+  install -Dm755 target/release/revry-daemon "$pkgdir/usr/bin/revry-daemon"
+  install -Dm755 target/release/revry-ui "$pkgdir/usr/bin/revry-ui"
+  install -Dm644 packaging/linux/revry.desktop "$pkgdir/usr/share/applications/revry.desktop"
+  install -Dm644 packaging/linux/revry-daemon.service "$pkgdir/usr/lib/systemd/user/revry-daemon.service"
+}

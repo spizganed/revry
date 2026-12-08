@@ -2,6 +2,7 @@
 //! stream-copy remuxer. It uses the system FFmpeg libraries through
 //! `ffmpeg-next` (see `docs/adr/004-ffmpeg-libraries.md`).
 
+pub mod audio;
 pub mod backend;
 pub mod buffer;
 pub mod encoder;
@@ -11,6 +12,7 @@ pub mod mux;
 use std::fmt;
 use std::sync::OnceLock;
 
+pub use audio::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder, DEFAULT_AUDIO_BITRATE};
 pub use backend::{Backend, BackendPreference, Candidate, Codec, candidates};
 pub use buffer::{ReplayBuffer, Snapshot};
 pub use encoder::Encoder;
@@ -23,6 +25,9 @@ pub struct StreamParams {
     pub parameters: ffmpeg_next::codec::Parameters,
     /// Time base of the packets of this stream.
     pub time_base: ffmpeg_next::Rational,
+    /// Track name in the container (for example "Game"). Audio tracks
+    /// also get the language `und`.
+    pub title: Option<String>,
 }
 
 impl fmt::Debug for StreamParams {
@@ -30,6 +35,7 @@ impl fmt::Debug for StreamParams {
         f.debug_struct("StreamParams")
             .field("codec", &self.parameters.id())
             .field("time_base", &self.time_base)
+            .field("title", &self.title)
             .finish()
     }
 }

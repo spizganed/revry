@@ -5,4 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Revry audio crate (stub)."
+description = "Revry audio: PipeWire per-app capture, track routing and the track mixer."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = "1"
+log = "0.4"
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.10", features = ["v0_3_65"] }
+
+[dev-dependencies]
+toml = { workspace = true }

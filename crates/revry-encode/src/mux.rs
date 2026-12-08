@@ -46,13 +46,15 @@ fn open_output(path: &Path, container: Container) -> Result<format::context::Out
     Ok(format::output_as(path, container.muxer())?)
 }
 
-/// Add a stream that copies `parameters`.
+/// Add a stream that copies `parameters` and `metadata` (title, language).
 fn add_copy_stream(
     octx: &mut format::context::Output,
     parameters: ff::codec::Parameters,
+    metadata: Dictionary<'_>,
 ) -> Result<(), EncodeError> {
     let mut ost = octx.add_stream(encoder::find(ff::codec::Id::None))?;
     ost.set_parameters(parameters);
+    ost.set_metadata(metadata);
     // The source tag can be wrong for the output container. Let the muxer pick.
     // SAFETY: `codecpar` is valid while the stream exists.
     unsafe {
@@ -61,9 +63,36 @@ fn add_copy_stream(
     Ok(())
 }
 
+/// Container metadata of one stream: its title, and the language `und`
+/// for audio.
+fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
+    let mut d = Dictionary::new();
+    if let Some(t) = &s.title {
+        d.set("title", t);
+    }
+    if s.parameters.medium() == media::Type::Audio {
+        d.set("language", "und");
+    }
+    d
+}
+
+/// The title and language of an input stream. Other tags (for example
+/// the Matroska `DURATION`) can be wrong after a remux, so they stay out.
+fn copied_metadata(ist: &format::stream::Stream<'_>) -> Dictionary<'static> {
+    let mut d = Dictionary::new();
+    for (k, v) in ist.metadata().iter() {
+        if k.eq_ignore_ascii_case("title") || k.eq_ignore_ascii_case("language") {
+            d.set(&k.to_ascii_lowercase(), v);
+        }
+    }
+    d
+}
+
 /// Save a snapshot by stream copy. Timestamps start at 0.
 ///
-/// `streams[i]` describes packets with `stream_index == i`.
+/// `streams[i]` describes packets with `stream_index == i`. The first
+/// packet (a video keyframe) sets the start. Packets of other streams
+/// that start before it are dropped, so all tracks start together.
 pub fn save(
     snapshot: &Snapshot,
     streams: &[StreamParams],
@@ -81,14 +110,24 @@ pub fn save(
     }
     let mut octx = open_output(path, container)?;
     for s in streams {
-        add_copy_stream(&mut octx, s.parameters.clone())?;
+        add_copy_stream(&mut octx, s.parameters.clone(), stream_metadata(s))?;
     }
     octx.write_header_with(container.header_options())?;
     // The muxer sets the stream time bases in the header step.
     let out_tb: Vec<Rational> = octx.streams().map(|s| s.time_base()).collect();
     let in_tb: Vec<Rational> = streams.iter().map(|s| s.time_base).collect();
     let offsets = stream_offsets(first.pts, in_tb[first.stream_index], &in_tb);
+    let first_index = first.stream_index;
+    let first_pts = first
+        .pts
+        .rescale(in_tb[first_index], Rational(1, 1_000_000_000));
     for p in &snapshot.packets {
+        let tb = in_tb[p.stream_index];
+        if p.stream_index != first_index
+            && p.pts.rescale(tb, Rational(1, 1_000_000_000)) < first_pts
+        {
+            continue;
+        }
         let offset = offsets[p.stream_index];
         let mut pkt = ff::Packet::copy(&p.data);
         pkt.set_pts(Some(p.pts - offset));
@@ -329,7 +368,7 @@ pub fn remux(input: &Path, output: &Path, opts: &RemuxOptions) -> Result<(), Enc
             map.push(None);
         } else {
             map.push(Some(octx.nb_streams() as usize));
-            add_copy_stream(&mut octx, ist.parameters())?;
+            add_copy_stream(&mut octx, ist.parameters(), copied_metadata(&ist))?;
         }
     }
     let reference = ictx
