@@ -1,11 +1,13 @@
 //! Global hotkeys.
 //!
-//! Backends, in order:
+//! One backend runs for a session:
 //! - Wayland: the `GlobalShortcuts` portal binds `save-clip` with the
 //!   configured key as the preferred trigger.
 //! - X11: `XGrabKey` on the root window.
 //! - evdev (opt-in, `hotkey.evdev = true`): reads `/dev/input/event*`.
-//!   The user must be in the `input` group.
+//!   The user must be in the `input` group. It starts only when the
+//!   portal or X11 backend fails (or the session has none), so one key
+//!   press never gives two clips.
 //!
 //! Each backend fails soft: it logs one line and points to `revry clip`
 //! for a compositor bind.
@@ -15,6 +17,9 @@ use std::sync::Arc;
 
 /// The callback a backend calls on a key press.
 pub type Trigger = Arc<dyn Fn() + Send + Sync>;
+
+/// Called when a backend ends without a working hotkey.
+type Fallback = Box<dyn FnOnce() + Send>;
 
 const FALLBACK_HINT: &str = "bind `revry clip` in your compositor config instead";
 
@@ -183,15 +188,19 @@ pub fn start(spec: &str, evdev: bool, trigger: Trigger) {
     #[cfg(target_os = "linux")]
     {
         let env = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
+        let fallback: Fallback = if evdev {
+            let (h, t) = (hotkey.clone(), Arc::clone(&trigger));
+            Box::new(move || evdev::spawn(h, t))
+        } else {
+            Box::new(|| {})
+        };
         if env("WAYLAND_DISPLAY") {
-            portal::spawn(hotkey.clone(), Arc::clone(&trigger));
+            portal::spawn(hotkey, trigger, fallback);
         } else if env("DISPLAY") {
-            x11::spawn(hotkey.clone(), Arc::clone(&trigger));
+            x11::spawn(hotkey, trigger, fallback);
         } else {
             log::info!("hotkey: no Wayland or X11 session; {FALLBACK_HINT}");
-        }
-        if evdev {
-            evdev::spawn(hotkey, trigger);
+            fallback();
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -207,9 +216,9 @@ mod portal {
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
     use futures_util::StreamExt;
 
-    use super::{FALLBACK_HINT, Hotkey, Trigger};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, Trigger};
 
-    pub fn spawn(hotkey: Hotkey, trigger: Trigger) {
+    pub fn spawn(hotkey: Hotkey, trigger: Trigger, fallback: Fallback) {
         let r = std::thread::Builder::new()
             .name("revry-hotkey-portal".into())
             .spawn(move || {
@@ -220,12 +229,17 @@ mod portal {
                     Ok(rt) => rt,
                     Err(e) => {
                         log::warn!("hotkey portal: runtime: {e}; {FALLBACK_HINT}");
+                        fallback();
                         return;
                     }
                 };
-                if let Err(e) = rt.block_on(run(&hotkey, &trigger)) {
-                    log::warn!("hotkey portal: GlobalShortcuts failed: {e}; {FALLBACK_HINT}");
+                match rt.block_on(run(&hotkey, &trigger)) {
+                    Err(e) => {
+                        log::warn!("hotkey portal: GlobalShortcuts failed: {e}; {FALLBACK_HINT}");
+                    }
+                    Ok(()) => log::warn!("hotkey portal: the shortcut stream ended"),
                 }
+                fallback();
             });
         if let Err(e) = r {
             log::warn!("hotkey portal: thread: {e}");
@@ -265,17 +279,37 @@ mod portal {
 mod x11 {
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
+    use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 
-    use super::{FALLBACK_HINT, Hotkey, Trigger};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, Trigger};
 
-    pub fn spawn(hotkey: Hotkey, trigger: Trigger) {
+    /// Turns the key events into one trigger for each physical press.
+    #[derive(Default)]
+    pub struct PressFilter {
+        down: bool,
+    }
+
+    impl PressFilter {
+        /// True for the first press after a release. With XKB detectable
+        /// auto-repeat, a held key sends more presses and no release.
+        pub fn press(&mut self) -> bool {
+            !std::mem::replace(&mut self.down, true)
+        }
+
+        pub fn release(&mut self) {
+            self.down = false;
+        }
+    }
+
+    pub fn spawn(hotkey: Hotkey, trigger: Trigger, fallback: Fallback) {
         let r = std::thread::Builder::new()
             .name("revry-hotkey-x11".into())
             .spawn(move || {
                 if let Err(e) = run(&hotkey, &trigger) {
                     log::warn!("hotkey x11: {e}; {FALLBACK_HINT}");
                 }
+                fallback();
             });
         if let Err(e) = r {
             log::warn!("hotkey x11: thread: {e}");
@@ -284,6 +318,24 @@ mod x11 {
 
     fn run(hotkey: &Hotkey, trigger: &Trigger) -> Result<(), Box<dyn std::error::Error>> {
         let (conn, screen) = x11rb::connect(None)?;
+        // Without this, the server sends a KeyRelease and a KeyPress for
+        // each auto-repeat, and a held key would save many clips.
+        let flags = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+        let detectable = conn.xkb_use_extension(1, 0)?.reply()?.supported
+            && conn
+                .xkb_per_client_flags(
+                    xkb::ID::USE_CORE_KBD.into(),
+                    flags,
+                    flags,
+                    xkb::BoolCtrl::from(0u8),
+                    xkb::BoolCtrl::from(0u8),
+                    xkb::BoolCtrl::from(0u8),
+                )?
+                .reply()
+                .is_ok_and(|r| r.supported & flags != 0u32.into());
+        if !detectable {
+            return Err("the X server has no XKB detectable auto-repeat".into());
+        }
         let root = conn.setup().roots[screen].root;
         let (min, max) = (conn.setup().min_keycode, conn.setup().max_keycode);
         let map = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
@@ -324,9 +376,12 @@ mod x11 {
             .check()?;
         }
         log::info!("hotkey x11: grabbed {}", hotkey.portal_trigger());
+        let mut filter = PressFilter::default();
         loop {
-            if let Event::KeyPress(_) = conn.wait_for_event()? {
-                trigger();
+            match conn.wait_for_event()? {
+                Event::KeyPress(_) if filter.press() => trigger(),
+                Event::KeyRelease(_) => filter.release(),
+                _ => {}
             }
         }
     }
@@ -442,6 +497,17 @@ mod tests {
         assert_eq!(code("Q"), Some(16));
         assert_eq!(code("M"), Some(50));
         assert_eq!(Hotkey::parse("F1").unwrap().x11_keysym(), 0xffbe);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_key_triggers_once() {
+        let mut f = x11::PressFilter::default();
+        assert!(f.press());
+        assert!(!f.press());
+        assert!(!f.press());
+        f.release();
+        assert!(f.press());
     }
 
     #[test]

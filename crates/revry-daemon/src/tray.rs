@@ -22,6 +22,8 @@ const ICON_REC: &[u8] = include_bytes!("../../../assets/icons/tray/revry-tray-re
 pub fn status_line(s: &StatusInfo) -> String {
     let state = if s.paused {
         "Paused"
+    } else if s.halted {
+        "Stopped (dialog cancelled)"
     } else if s.buffering {
         "Buffering"
     } else {
@@ -130,8 +132,9 @@ fn run(daemon: &Arc<Daemon>) {
                 });
             } else if id == pause.id() {
                 let d = Arc::clone(daemon);
-                let paused = d.status().paused;
-                std::thread::spawn(move || d.set_paused(!paused));
+                let s = d.status();
+                let resume = s.paused || s.halted;
+                std::thread::spawn(move || d.set_paused(!resume));
                 next_update = Instant::now();
             } else if id == ui.id() {
                 spawn_ui();
@@ -146,7 +149,11 @@ fn run(daemon: &Arc<Daemon>) {
             let s = daemon.status();
             if last.as_ref() != Some(&s) {
                 status.set_text(status_line(&s));
-                pause.set_text(if s.paused { "Resume" } else { "Pause" });
+                pause.set_text(if s.paused || s.halted {
+                    "Resume"
+                } else {
+                    "Pause"
+                });
                 if last.as_ref().is_none_or(|l| l.buffering != s.buffering) {
                     let icon = if s.buffering { &rec } else { &idle };
                     let _ = tray.set_icon(icon.clone());
@@ -166,7 +173,9 @@ mod tests {
         let mut s = StatusInfo {
             buffering: true,
             paused: false,
+            halted: false,
             buffer_seconds: 42,
+            retained_seconds: 0,
             drops: 0,
         };
         assert_eq!(status_line(&s), "Buffering: 42 s in buffer");
@@ -176,6 +185,9 @@ mod tests {
         s.buffering = false;
         s.drops = 0;
         assert!(status_line(&s).starts_with("Paused"));
+        s.paused = false;
+        s.halted = true;
+        assert!(status_line(&s).starts_with("Stopped"));
     }
 
     #[test]

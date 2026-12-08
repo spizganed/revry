@@ -204,3 +204,112 @@ fn cancel_stops_and_removes_output() {
     assert!(matches!(r, Err(ShrinkError::Cancelled)), "{r:?}");
     assert!(!out.exists());
 }
+
+#[test]
+fn failed_job_keeps_an_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mp4");
+    std::fs::write(&out, b"user file").unwrap();
+    for target in [
+        ShrinkTarget::SizeMb(0.02),
+        ShrinkTarget::Crf(99),
+        ShrinkTarget::SizeMb(-1.0),
+    ] {
+        let r = shrink(
+            &src,
+            &out,
+            &options(target),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+        assert!(r.is_err());
+    }
+    let r = shrink(
+        &src,
+        &out,
+        &options(ShrinkTarget::SizeMb(1.0)),
+        &mut |_| {},
+        &AtomicBool::new(true),
+    );
+    assert!(matches!(r, Err(ShrinkError::Cancelled)), "{r:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"user file");
+    // No temporary file stays in the folder.
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+}
+
+#[test]
+fn success_replaces_an_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mp4");
+    std::fs::write(&out, b"old").unwrap();
+    let report = shrink(
+        &src,
+        &out,
+        &options(ShrinkTarget::SizeMb(1.0)),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(std::fs::metadata(&out).unwrap().len(), report.output_bytes);
+    assert!(report.output_bytes > 1000);
+}
+
+/// A padded AV1 clip (1920x1088 coded, crop 8) shrinks to 1920x1080, and the
+/// output has no crop data.
+#[test]
+fn shrink_applies_the_container_crop() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    let (buf, params) = av1_padded_clip(1920, 1088, 8);
+    save_mkv(&buf.snapshot(), std::slice::from_ref(&params), &src).unwrap();
+    assert_eq!(probe_video_size(&src), (1920, 1088, 8));
+
+    let out = dir.path().join("out.mp4");
+    shrink(
+        &src,
+        &out,
+        &options(ShrinkTarget::Crf(30)),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("shrink");
+    assert_eq!(probe_video_size(&out), (1920, 1080, 0));
+}
+
+/// AMD and Intel run VA-API in `Auto`. Shrink cannot, so it must say so
+/// before it makes a file.
+#[test]
+fn shrink_without_a_usable_encoder_fails_early() {
+    let mut profile = dev_profile(10);
+    profile.architecture.vendor = revry_core::Vendor::Amd;
+    assert!(!revry_encode::has_encoder(
+        &profile,
+        BackendPreference::Auto
+    ));
+    assert!(revry_encode::has_encoder(
+        &profile,
+        BackendPreference::Software
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.mp4");
+    let r = shrink(
+        &dir.path().join("missing.mkv"),
+        &out,
+        &ShrinkOptions::new(profile, ShrinkTarget::Crf(30)),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(
+        r,
+        Err(ShrinkError::Encode(revry_encode::EncodeError::NoEncoder(_)))
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}

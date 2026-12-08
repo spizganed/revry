@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver as FrameRx, RecvTimeoutError, Sender as FrameTx, TrySendError};
 use revry_audio::{AudioCapture, AudioChunk, Mixer, RoutingRules, Track};
 use revry_capture::frame::{drm, monotonic_ns};
-use revry_capture::{CaptureConfig, CaptureSource, CapturedFrame, FrameData};
+use revry_capture::x11::X11Capture;
+use revry_capture::{CaptureConfig, CaptureError, CaptureSource, CapturedFrame, FrameData};
 use revry_core::GpuProfile;
 use revry_encode::{
     AudioEncoder, BackendPreference, Encoder, ReplayBuffer, Snapshot, StreamParams, candidates,
@@ -71,6 +72,41 @@ pub struct PipelineSpec {
     pub routing: RoutingRules,
     pub audio_bitrate: u32,
     pub source: Source,
+    /// Zero-based monitor index from `capture.monitor`. `None`: active.
+    pub monitor: Option<usize>,
+}
+
+/// Why a pipeline did not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartError {
+    /// The user cancelled the portal dialog. A retry would ask again.
+    Cancelled(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Cancelled(m) | Self::Failed(m)) = self;
+        f.write_str(m)
+    }
+}
+
+impl From<String> for StartError {
+    fn from(m: String) -> Self {
+        Self::Failed(m)
+    }
+}
+
+impl From<CaptureError> for StartError {
+    fn from(e: CaptureError) -> Self {
+        // `ashpd` words a closed dialog as "Portal request was cancelled".
+        match &e {
+            CaptureError::Portal(m) if m.contains("was cancelled") => {
+                Self::Cancelled(e.to_string())
+            }
+            _ => Self::Failed(e.to_string()),
+        }
+    }
 }
 
 /// Logs at most once in each period and counts the rest.
@@ -114,6 +150,18 @@ pub struct BufferHandle {
 }
 
 impl BufferHandle {
+    pub(crate) fn new(buffer: Arc<ReplayBuffer>, streams: Vec<Option<StreamParams>>) -> Self {
+        Self {
+            buffer,
+            streams: Arc::new(Mutex::new(streams)),
+        }
+    }
+
+    /// True once the buffer holds a packet.
+    pub fn has_output(&self) -> bool {
+        !self.buffer.is_empty()
+    }
+
     /// A copy of the buffer and its stream list, or `None` before the
     /// video encoder opened.
     pub fn snapshot(&self) -> Option<(Snapshot, Vec<StreamParams>)> {
@@ -154,7 +202,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     /// Open the audio encoders, start the sources and the encode threads.
-    pub fn start(spec: &PipelineSpec) -> Result<Self, String> {
+    pub fn start(spec: &PipelineSpec) -> Result<Self, StartError> {
         let buffer = Arc::new(ReplayBuffer::new(spec.buffer_seconds, 0));
         let tracks = spec.routing.tracks();
         let mut audio_encoders = Vec::new();
@@ -167,10 +215,7 @@ impl Pipeline {
         }
         let candidates = candidates(&spec.profile, u32::MAX, spec.preference)
             .map_err(|e| format!("encoder candidates: {e}"))?;
-        let handle = BufferHandle {
-            buffer,
-            streams: Arc::new(Mutex::new(streams)),
-        };
+        let handle = BufferHandle::new(buffer, streams);
         let flags = Arc::new(Flags {
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -188,11 +233,24 @@ impl Pipeline {
         let (chunk_tx, chunk_rx) = mpsc::sync_channel(AUDIO_QUEUE);
         let fps = match spec.source {
             Source::Capture => {
-                let mut cap = CaptureSource::detect(CaptureConfig {
-                    x11_fps: spec.profile.recommended.fps,
-                })
-                .map_err(|e| e.to_string())?;
-                cap.start(frame_tx).map_err(|e| e.to_string())?;
+                let x11_fps = spec.profile.recommended.fps;
+                let mut cap = CaptureSource::detect(CaptureConfig { x11_fps })?;
+                if let Some(index) = spec.monitor {
+                    if matches!(cap, CaptureSource::X11(_)) {
+                        match crate::monitor::x11_region(index) {
+                            Some(r) => cap = CaptureSource::X11(X11Capture::new(x11_fps, Some(r))),
+                            None => log::warn!(
+                                "capture.monitor: monitor {} not found; capture the whole screen",
+                                index + 1
+                            ),
+                        }
+                    } else {
+                        log::warn!(
+                            "capture.monitor: the portal dialog picks the monitor on Wayland"
+                        );
+                    }
+                }
+                cap.start(frame_tx)?;
                 log::info!("capture: {:?} backend", cap.kind());
                 p.capture = Some(Arc::new(Mutex::new(cap)));
                 match AudioCapture::start(spec.routing.clone(), chunk_tx) {
@@ -226,11 +284,11 @@ impl Pipeline {
         Ok(p)
     }
 
-    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), StartError> {
         let t = std::thread::Builder::new()
             .name(name.into())
             .spawn(f)
-            .map_err(|e| format!("thread {name}: {e}"))?;
+            .map_err(|e| StartError::Failed(format!("thread {name}: {e}")))?;
         self.threads.push(t);
         Ok(())
     }

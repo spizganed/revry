@@ -159,3 +159,50 @@ fn stale_socket_is_replaced() {
     assert!(path.exists());
     bind(&path).unwrap();
 }
+
+/// Two clips at the same time get two different files.
+#[test]
+fn concurrent_clips_use_different_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        &options(tmp.path(), CaptureMode::default()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon.reconcile();
+    std::thread::sleep(Duration::from_secs(4));
+    let jobs: Vec<_> = (0..3)
+        .map(|_| {
+            let d = Arc::clone(&daemon);
+            std::thread::spawn(move || d.clip())
+        })
+        .collect();
+    let paths: Vec<_> = jobs
+        .into_iter()
+        .map(|j| j.join().unwrap().expect("clip saved"))
+        .collect();
+    let unique: std::collections::HashSet<_> = paths.iter().collect();
+    assert_eq!(unique.len(), paths.len(), "{paths:?}");
+    daemon.shutdown();
+}
+
+#[test]
+fn shrink_rejects_bad_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        &options(tmp.path(), CaptureMode::Manual),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let missing = Request::Shrink {
+        input: tmp.path().join("none.mkv"),
+        target_mb: 10,
+    };
+    assert!(matches!(
+        daemon.handle_request(&missing),
+        Response::Error(e) if e.contains("not a file")
+    ));
+    let zero = Request::Shrink {
+        input: tmp.path().to_path_buf(),
+        target_mb: 0,
+    };
+    assert!(matches!(daemon.handle_request(&zero), Response::Error(_)));
+}

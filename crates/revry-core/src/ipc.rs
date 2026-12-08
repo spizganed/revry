@@ -20,6 +20,12 @@ pub enum Request {
     Pause,
     Resume,
     Shutdown,
+    /// Shrink a clip file to at most `target_mb` MB. The daemon answers
+    /// when the job ends.
+    Shrink {
+        input: PathBuf,
+        target_mb: u32,
+    },
 }
 
 /// The daemon state that `Request::Status` reports.
@@ -29,8 +35,14 @@ pub struct StatusInfo {
     pub buffering: bool,
     /// The user paused the buffer.
     pub paused: bool,
-    /// Seconds of content in the buffer now.
+    /// The user cancelled the portal dialog. No capture runs until the
+    /// user resumes.
+    pub halted: bool,
+    /// Seconds of content in the live buffer. 0 when no pipeline runs.
     pub buffer_seconds: u32,
+    /// Seconds in the kept buffer of the last pipeline. A clip uses it
+    /// while the live buffer is empty. 0 when it is too old.
+    pub retained_seconds: u32,
     /// Video frames dropped because the encoder was late, since start.
     pub drops: u64,
 }
@@ -42,6 +54,8 @@ pub enum Response {
     Status(StatusInfo),
     /// The saved clip file.
     Clip(PathBuf),
+    /// The shrunk file, next to the input.
+    Shrunk(PathBuf),
     Error(String),
 }
 
@@ -113,6 +127,10 @@ mod tests {
             Request::Pause,
             Request::Resume,
             Request::Shutdown,
+            Request::Shrink {
+                input: PathBuf::from("/tmp/a.mkv"),
+                target_mb: 10,
+            },
         ] {
             buf.clear();
             write_frame(&mut buf, &req).unwrap();
@@ -122,7 +140,9 @@ mod tests {
         let resp = Response::Status(StatusInfo {
             buffering: true,
             paused: false,
+            halted: true,
             buffer_seconds: 30,
+            retained_seconds: 12,
             drops: 7,
         });
         buf.clear();

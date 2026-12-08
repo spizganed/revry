@@ -88,3 +88,28 @@ fn wrong_plane_count_is_rejected() {
     };
     assert!(enc.encode(&f).is_err());
 }
+
+/// VCN4 pads 1080p AV1 to 1088 rows. The muxer must write the crop, so
+/// that players show 1080. Software AV1 stands in for `av1_vaapi`.
+#[test]
+fn av1_padded_1080p_is_cropped_in_container() {
+    let (buf, params) = av1_padded_clip(1920, 1088, 8);
+    let snap = buf.snapshot();
+    let dir = tempfile::tempdir().unwrap();
+    for (file, container) in [("c.mkv", Container::Mkv), ("c.mp4", Container::Mp4)] {
+        let path = dir.path().join(file);
+        save(&snap, std::slice::from_ref(&params), &path, container).unwrap();
+        let (cw, ch, crop) = probe_video_size(&path);
+        assert_eq!(
+            (cw, ch - crop),
+            (1920, 1080),
+            "{file}: {cw}x{ch} crop {crop}"
+        );
+        // Square pixels, so the 1920x1080 picture is not stretched.
+        let sar = probe_sar(&path);
+        assert!(
+            matches!(sar.as_deref(), None | Some("1:1")),
+            "{file}: SAR {sar:?}"
+        );
+    }
+}

@@ -29,7 +29,7 @@ tray-icon = { version = "0.28", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 ashpd = { version = "0.14", features = ["global_shortcuts"] }
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["xkb", "randr"] }
 tokio = { version = "1", features = ["rt"] }
 futures-util = { version = "0.3", default-features = false }
 png = "0.18"

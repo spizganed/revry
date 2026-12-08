@@ -10,8 +10,14 @@
 //! - Software (tests only): libx264 or libx265 with real 2-pass and a
 //!   stats file in a temporary directory.
 //!
-//! VA-API needs a hardware frames context to open (see `encoder.rs`). Until
-//! that exists, a VA-API open fails and the next candidate runs.
+//! The encoder candidates come from `candidates`. Each option set of a
+//! candidate gets the job rate control on top (`with_rate`). `Auto` has no
+//! software candidate: the spec allows software only on user request.
+//!
+//! VA-API needs a hardware frames context (see `encoder.rs`). Until that
+//! exists, Shrink skips VA-API candidates. With no other candidate,
+//! `shrink` fails with `NoEncoder` before it makes a file. `has_encoder`
+//! tells this up front.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -390,6 +396,8 @@ struct Probe {
     origin_ns: i64,
     video: usize,
     fps: Rational,
+    /// Padding the container marks on the coded video picture.
+    crop: Crop,
     /// Packet bytes of each stream.
     bytes: Vec<u64>,
     audio: Vec<usize>,
@@ -397,12 +405,67 @@ struct Probe {
 
 const NS: Rational = Rational(1, 1_000_000_000);
 
+/// Pixels to cut from the coded picture: the container frame cropping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Crop {
+    top: u32,
+    bottom: u32,
+    left: u32,
+    right: u32,
+}
+
+impl Crop {
+    /// Read the frame-cropping side data of stream parameters.
+    fn from_parameters(par: &codec::Parameters) -> Self {
+        use ff::ffi::AVPacketSideDataType::AV_PKT_DATA_FRAME_CROPPING;
+        // SAFETY: `as_ptr` gives the valid `AVCodecParameters` of `par`.
+        // `coded_side_data` points to `nb_coded_side_data` entries, and each
+        // `data` points to `size` valid bytes.
+        unsafe {
+            let p = par.as_ptr();
+            if (*p).coded_side_data.is_null() {
+                return Self::default();
+            }
+            let list = std::slice::from_raw_parts(
+                (*p).coded_side_data,
+                usize::try_from((*p).nb_coded_side_data).unwrap_or(0),
+            );
+            for sd in list {
+                if sd.type_ == AV_PKT_DATA_FRAME_CROPPING && sd.size >= 16 && !sd.data.is_null() {
+                    let d = std::slice::from_raw_parts(sd.data, 16);
+                    let n = |i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+                    // Layout: top, bottom, left, right.
+                    return Self {
+                        top: n(0),
+                        bottom: n(4),
+                        left: n(8),
+                        right: n(12),
+                    };
+                }
+            }
+        }
+        Self::default()
+    }
+
+    fn is_none(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Size left after the crop, or `None` when nothing is left.
+    fn apply_to(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let w = width.checked_sub(self.left.checked_add(self.right)?)?;
+        let h = height.checked_sub(self.top.checked_add(self.bottom)?)?;
+        (w > 0 && h > 0).then_some((w, h))
+    }
+}
+
 fn scan(input: &Path) -> Result<Probe, ShrinkError> {
     let mut ictx = format::input(input)?;
     let video = ictx
         .streams()
         .best(media::Type::Video)
         .ok_or_else(|| ShrinkError::BadInput("no video stream".into()))?;
+    let crop = Crop::from_parameters(&video.parameters());
     let (video_idx, fps) = {
         let f = video.avg_frame_rate();
         let f = if f.numerator() > 0 && f.denominator() > 0 {
@@ -463,6 +526,7 @@ fn scan(input: &Path) -> Result<Probe, ShrinkError> {
         origin_ns,
         video: video_idx,
         fps,
+        crop,
         bytes,
         audio,
     })
@@ -525,12 +589,16 @@ impl PacketSink for Out {
 struct VideoPipe {
     dec: decoder::Video,
     enc: encoder::Video,
-    scaler: Option<(Pixel, scaling::Context)>,
+    /// The scaler and the input (format, width, height) it was built for.
+    scaler: Option<((Pixel, u32, u32), scaling::Context)>,
     in_tb: Rational,
     origin_pts: i64,
     width: u32,
     height: u32,
     fmt: Pixel,
+    /// Container crop and the coded size it applies to.
+    crop: Crop,
+    coded: (u32, u32),
     /// Time of the last frame in ns, for progress.
     last_ns: i64,
 }
@@ -559,29 +627,58 @@ impl VideoPipe {
         }
     }
 
+    /// Cut the container padding from a decoded frame. A frame of another
+    /// size is left alone: the decoder has cropped it already. Returns
+    /// whether the frame changed. The cropped planes may be unaligned, so
+    /// the caller sends such a frame through the scaler.
+    fn cut_padding(&self, f: &mut frame::Video) -> Result<bool, ShrinkError> {
+        if self.crop.is_none() || (f.width(), f.height()) != self.coded {
+            return Ok(false);
+        }
+        // SAFETY: `as_mut_ptr` gives the valid `AVFrame` that `f` owns. The
+        // crop fields are plain integers. `av_frame_apply_cropping` only
+        // moves the plane pointers inside the frame buffers.
+        let r = unsafe {
+            let p = f.as_mut_ptr();
+            (*p).crop_top = self.crop.top as usize;
+            (*p).crop_bottom = self.crop.bottom as usize;
+            (*p).crop_left = self.crop.left as usize;
+            (*p).crop_right = self.crop.right as usize;
+            ff::ffi::av_frame_apply_cropping(p, ff::ffi::AV_FRAME_CROP_UNALIGNED as i32)
+        };
+        if r < 0 {
+            return Err(ff::Error::from(r).into());
+        }
+        Ok(true)
+    }
+
     fn encode(&mut self, f: &mut frame::Video, out: &mut Option<Out>) -> Result<(), ShrinkError> {
         let ts = f.timestamp().or(f.pts()).unwrap_or(0);
         self.last_ns = ts.rescale(self.in_tb, NS) - self.origin_pts.rescale(self.in_tb, NS);
         let pts = (ts - self.origin_pts).rescale(self.in_tb, ENC_TB);
-        let same = f.format() == self.fmt && f.width() == self.width && f.height() == self.height;
+        let cropped = self.cut_padding(f)?;
+        let same = !cropped
+            && f.format() == self.fmt
+            && f.width() == self.width
+            && f.height() == self.height;
         if same {
             f.set_pts(Some(pts));
             // The decoder picture type would force the frame type.
             f.set_kind(ff::picture::Type::None);
             self.enc.send_frame(&*f)?;
         } else {
-            let fmt = f.format();
-            if self.scaler.as_ref().is_none_or(|(p, _)| *p != fmt) {
+            let key = (f.format(), f.width(), f.height());
+            if self.scaler.as_ref().is_none_or(|(k, _)| *k != key) {
                 let ctx = scaling::Context::get(
-                    fmt,
-                    f.width(),
-                    f.height(),
+                    key.0,
+                    key.1,
+                    key.2,
                     self.fmt,
                     self.width,
                     self.height,
                     scaling::Flags::BILINEAR,
                 )?;
-                self.scaler = Some((fmt, ctx));
+                self.scaler = Some((key, ctx));
             }
             let mut dst = frame::Video::empty();
             if let Some((_, s)) = self.scaler.as_mut() {
@@ -775,6 +872,37 @@ impl Drop for TempDir {
     }
 }
 
+/// Keys that set rate control or quality. `with_rate` removes them from a
+/// candidate option set, so the set cannot fight the job rate control.
+const RATE_KEYS: [&str; 12] = [
+    "rc",
+    "rc_mode",
+    "qp",
+    "cq",
+    "crf",
+    "b",
+    "maxrate",
+    "bufsize",
+    "global_quality",
+    "multipass",
+    "preset",
+    "tune",
+];
+
+/// A candidate option set with the Shrink rate control on top. Pure.
+///
+/// The candidate set keeps its other keys, for example `bf` of the full
+/// VA-API set. The keys in `job` replace the keys of the same name.
+fn with_rate(set: &EncoderOptions, job: EncoderOptions) -> EncoderOptions {
+    let mut out: EncoderOptions = set
+        .iter()
+        .filter(|(k, _)| !RATE_KEYS.contains(k) && !job.iter().any(|(j, _)| j == k))
+        .cloned()
+        .collect();
+    out.extend(job);
+    out
+}
+
 fn open_video(
     c: &Candidate,
     options: &EncoderOptions,
@@ -841,6 +969,7 @@ fn run_pass(
             .decoder()
             .video()?;
         let (width, height) = (venc.width(), venc.height());
+        let (dec_w, dec_h) = (dec.width(), dec.height());
         let vpipe = VideoPipe {
             dec,
             enc: venc,
@@ -850,6 +979,8 @@ fn run_pass(
             width,
             height,
             fmt: vfmt,
+            crop: probe.crop,
+            coded: (dec_w, dec_h),
             last_ns: 0,
         };
         let mut apipes: Vec<Option<AudioPipe>> = (0..tbs.len()).map(|_| None).collect();
@@ -961,10 +1092,47 @@ fn container_header(c: Container) -> Dictionary<'static> {
     d
 }
 
+/// Candidates that Shrink can run, or the reason for each one it skips.
+///
+/// Shrink has software frames only, so it skips VA-API. It never falls
+/// back to a software encoder in `Auto`.
+fn usable(
+    profile: &GpuProfile,
+    preference: BackendPreference,
+) -> Result<Vec<Candidate>, EncodeError> {
+    let mut skipped = Vec::new();
+    let mut out = Vec::new();
+    for c in candidates(profile, u32::MAX, preference)? {
+        if c.backend == Backend::Vaapi {
+            // VA-API needs hardware frames. Shrink has software frames only.
+            skipped.push(format!("{}: needs a hardware frames context", c.encoder));
+        } else if encoder::find_by_name(c.encoder).is_none() {
+            skipped.push(format!("{}: not in this FFmpeg build", c.encoder));
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        if skipped.is_empty() {
+            skipped.push("no candidate for this profile".into());
+        }
+        return Err(EncodeError::NoEncoder(skipped));
+    }
+    Ok(out)
+}
+
+/// Whether Shrink has an encoder for `profile`. A cheap check with no file
+/// access: callers can reject a job up front. `false` for AMD and Intel
+/// in `Auto`, because VA-API Shrink is not built yet.
+pub fn has_encoder(profile: &GpuProfile, preference: BackendPreference) -> bool {
+    init().is_ok() && usable(profile, preference).is_ok()
+}
+
 /// Shrink `input` into `output`.
 ///
 /// `progress` gets values from 0.0 to 1.0. Set `cancel` to stop the job:
-/// the result is `Cancelled` and the output file is removed.
+/// the result is `Cancelled`. A failed job never touches an existing
+/// `output`: the job writes a temporary file and renames it on success.
 pub fn shrink(
     input: &Path,
     output: &Path,
@@ -972,11 +1140,31 @@ pub fn shrink(
     progress: &mut dyn FnMut(f32),
     cancel: &AtomicBool,
 ) -> Result<ShrinkReport, ShrinkError> {
-    let r = shrink_inner(input, output, opts, progress, cancel);
+    // Fail before any file is made when no encoder can run.
+    init()?;
+    usable(&opts.profile, opts.backend)?;
+    // Write to a temporary file next to `output`. An existing `output` stays
+    // until the job succeeds, and the rename replaces it in one step.
+    let tmp = temp_output(output);
+    let r = shrink_inner(input, &tmp, opts, progress, cancel).and_then(|report| {
+        std::fs::rename(&tmp, output)
+            .map_err(|e| ShrinkError::BadInput(format!("rename to {}: {e}", output.display())))?;
+        Ok(report)
+    });
     if r.is_err() {
-        let _ = std::fs::remove_file(output);
+        let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// A hidden temporary path in the folder of `output`. Same file system, so
+/// the final rename is atomic.
+fn temp_output(output: &Path) -> PathBuf {
+    let name = output.file_name().map_or_else(
+        || "shrink".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    output.with_file_name(format!(".{name}.{}.part", std::process::id()))
 }
 
 fn shrink_inner(
@@ -1017,7 +1205,7 @@ fn shrink_inner(
             (Rate::Crf(c), AudioPlan::Copy, None)
         }
     };
-    let cands = candidates(&opts.profile, u32::MAX, opts.backend)?;
+    let cands = usable(&opts.profile, opts.backend)?;
     let (cw, ch) = {
         let ictx = format::input(input)?;
         let st = ictx
@@ -1026,8 +1214,12 @@ fn shrink_inner(
         let d = codec::context::Context::from_parameters(st.parameters())?
             .decoder()
             .video()?;
-        // 4:2:0 needs even sizes.
-        (d.width() & !1, d.height() & !1)
+        // The output has the cropped size. 4:2:0 needs even sizes.
+        let (w, h) = probe
+            .crop
+            .apply_to(d.width(), d.height())
+            .ok_or_else(|| ShrinkError::BadInput("crop leaves no picture".into()))?;
+        (w & !1, h & !1)
     };
     let gop = (probe.fps.numerator() as u32 * 2 / probe.fps.denominator().max(1) as u32).max(1);
     let tmp = TempDir::new()?;
@@ -1040,67 +1232,74 @@ fn shrink_inner(
             Backend::Software => Pixel::YUV420P,
             Backend::Nvenc | Backend::Vaapi => Pixel::NV12,
         };
-        let opts_for = |pass| {
-            video_options(
-                c.backend,
-                c.codec,
-                rate,
-                pass,
-                opts.high_efficiency,
-                gop,
-                two_pass.then_some(stats.as_str()),
-            )
-        };
         let first_pass = if two_pass { Pass::First } else { Pass::Single };
-        let o1 = opts_for(first_pass);
-        let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt) {
-            Ok(v) => v,
-            Err(e) => {
-                attempts.push(format!("{} {:?}: {e}", c.encoder, o1));
-                continue;
+        // The first option set that opens wins, as in `Encoder::open`.
+        for set in &c.option_sets {
+            let opts_for = |pass| {
+                with_rate(
+                    set,
+                    video_options(
+                        c.backend,
+                        c.codec,
+                        rate,
+                        pass,
+                        opts.high_efficiency,
+                        gop,
+                        two_pass.then_some(stats.as_str()),
+                    ),
+                )
+            };
+            let o1 = opts_for(first_pass);
+            let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt) {
+                Ok(v) => v,
+                Err(e) => {
+                    attempts.push(format!("{} {:?}: {e}", c.encoder, o1));
+                    continue;
+                }
+            };
+            let mut prog = Progress {
+                cb: progress,
+                base: 0.0,
+                span: if two_pass { 0.5 } else { 1.0 },
+                last: 0.0,
+            };
+            if two_pass {
+                run_pass(input, &probe, venc, None, audio, fmt, cancel, &mut prog)?;
+                prog.base = 0.5;
+                let o2 = opts_for(Pass::Second);
+                let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt).map_err(|e| {
+                    EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)])
+                })?;
+                run_pass(
+                    input,
+                    &probe,
+                    venc2,
+                    Some((output, opts.container)),
+                    audio,
+                    fmt,
+                    cancel,
+                    &mut prog,
+                )?;
+            } else {
+                run_pass(
+                    input,
+                    &probe,
+                    venc,
+                    Some((output, opts.container)),
+                    audio,
+                    fmt,
+                    cancel,
+                    &mut prog,
+                )?;
             }
-        };
-        let mut prog = Progress {
-            cb: progress,
-            base: 0.0,
-            span: if two_pass { 0.5 } else { 1.0 },
-            last: 0.0,
-        };
-        if two_pass {
-            run_pass(input, &probe, venc, None, audio, fmt, cancel, &mut prog)?;
-            prog.base = 0.5;
-            let o2 = opts_for(Pass::Second);
-            let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt)
-                .map_err(|e| EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)]))?;
-            run_pass(
-                input,
-                &probe,
-                venc2,
-                Some((output, opts.container)),
-                audio,
-                fmt,
-                cancel,
-                &mut prog,
-            )?;
-        } else {
-            run_pass(
-                input,
-                &probe,
-                venc,
-                Some((output, opts.container)),
-                audio,
-                fmt,
-                cancel,
-                &mut prog,
-            )?;
+            progress(1.0);
+            return Ok(ShrinkReport {
+                output_bytes: std::fs::metadata(output).map_or(0, |m| m.len()),
+                encoder: c.encoder,
+                two_pass,
+                plan,
+            });
         }
-        progress(1.0);
-        return Ok(ShrinkReport {
-            output_bytes: std::fs::metadata(output).map_or(0, |m| m.len()),
-            encoder: c.encoder,
-            two_pass,
-            plan,
-        });
     }
     Err(EncodeError::NoEncoder(attempts).into())
 }
@@ -1159,6 +1358,31 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(plan_bitrate(TEN_MB, 0.0, 0.0, 0).is_err());
+    }
+
+    #[test]
+    fn with_rate_replaces_rate_keys_and_keeps_the_rest() {
+        let set: EncoderOptions = vec![
+            ("rc_mode", "CQP".into()),
+            ("qp", "24".into()),
+            ("g", "120".into()),
+            ("bf", "1".into()),
+        ];
+        let job = video_options(
+            Backend::Vaapi,
+            Codec::Hevc,
+            Rate::Vbr { kbps: 800 },
+            Pass::Single,
+            false,
+            60,
+            None,
+        );
+        let o = with_rate(&set, job);
+        assert_eq!(get(&o, "rc_mode"), Some("VBR"));
+        assert_eq!(get(&o, "qp"), None);
+        assert_eq!(get(&o, "bf"), Some("1"));
+        assert_eq!(get(&o, "g"), Some("60"));
+        assert_eq!(o.iter().filter(|(k, _)| *k == "g").count(), 1);
     }
 
     fn get<'a>(o: &'a EncoderOptions, k: &str) -> Option<&'a str> {

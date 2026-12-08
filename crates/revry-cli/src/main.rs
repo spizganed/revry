@@ -1,4 +1,5 @@
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use clap::{Parser, Subcommand};
@@ -21,6 +22,14 @@ enum Cmd {
     Pause,
     /// Resume the replay buffer
     Resume,
+    /// Shrink a clip file to a target size (the daemon runs the job)
+    Shrink {
+        /// The clip to shrink
+        file: PathBuf,
+        /// Largest output size in MB
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+        target: u32,
+    },
     /// Open the GUI
     Ui,
 }
@@ -42,17 +51,24 @@ fn run(cmd: Cmd) -> Result<(), String> {
         Cmd::Status => Request::Status,
         Cmd::Pause => Request::Pause,
         Cmd::Resume => Request::Resume,
+        Cmd::Shrink { file, target } => Request::Shrink {
+            // The daemon has its own working directory.
+            input: std::path::absolute(&file).map_err(|e| format!("{}: {e}", file.display()))?,
+            target_mb: target,
+        },
     };
     match send(&req)? {
         Response::Ok => Ok(()),
         Response::Status(s) => {
             println!("buffering: {}", s.buffering);
             println!("paused: {}", s.paused);
+            println!("halted: {}", s.halted);
             println!("buffer_seconds: {}", s.buffer_seconds);
+            println!("retained_seconds: {}", s.retained_seconds);
             println!("drops: {}", s.drops);
             Ok(())
         }
-        Response::Clip(path) => {
+        Response::Clip(path) | Response::Shrunk(path) => {
             println!("{}", path.display());
             Ok(())
         }

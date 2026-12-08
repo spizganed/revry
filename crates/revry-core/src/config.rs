@@ -3,6 +3,7 @@
 //! A missing file gives the defaults. A missing key gives its default.
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -193,20 +194,34 @@ pub fn clip_file_name(time: &jiff::civil::DateTime, container: ContainerKind) ->
     )
 }
 
-/// A free clip path in `dir` for the current local time. If the name is
-/// taken (two clips in one second), a `_2`, `_3`, ... suffix is added.
-pub fn new_clip_path(dir: &Path, container: ContainerKind) -> PathBuf {
+/// Reserve a free clip path in `dir` for the current local time: create
+/// the empty file with `create_new`, so two callers never get one path.
+/// If the name is taken (two clips in one second), a `_2`, `_3`, ...
+/// suffix is added. The caller writes the clip over the empty file and
+/// removes it on failure.
+pub fn reserve_clip_path(dir: &Path, container: ContainerKind) -> io::Result<PathBuf> {
     let now = jiff::Zoned::now().datetime();
     let name = clip_file_name(&now, container);
-    let first = dir.join(&name);
-    if !first.exists() {
-        return first;
+    let ext = container.extension();
+    let stem = name.trim_end_matches(&format!(".{ext}"));
+    for n in 1u32.. {
+        let file = if n == 1 {
+            name.clone()
+        } else {
+            format!("{stem}_{n}.{ext}")
+        };
+        let path = dir.join(file);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
-    let stem = name.trim_end_matches(&format!(".{}", container.extension()));
-    (2..)
-        .map(|n| dir.join(format!("{stem}_{n}.{}", container.extension())))
-        .find(|p| !p.exists())
-        .expect("an unused suffix exists")
+    unreachable!("the suffix loop only ends with a return")
 }
 
 #[cfg(test)]
@@ -312,10 +327,27 @@ mod tests {
     #[test]
     fn clip_path_avoids_collision() {
         let tmp = tempfile::tempdir().unwrap();
-        let a = new_clip_path(tmp.path(), ContainerKind::Mkv);
-        std::fs::write(&a, b"x").unwrap();
-        let b = new_clip_path(tmp.path(), ContainerKind::Mkv);
+        let a = reserve_clip_path(tmp.path(), ContainerKind::Mkv).unwrap();
+        let b = reserve_clip_path(tmp.path(), ContainerKind::Mkv).unwrap();
         assert_ne!(a, b);
+        assert!(a.exists() && b.exists());
         assert!(b.extension().is_some_and(|e| e == "mkv"));
+    }
+
+    #[test]
+    fn clip_path_is_unique_across_threads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let paths: Vec<PathBuf> = (0..8)
+            .map(|_| {
+                let d = dir.clone();
+                std::thread::spawn(move || reserve_clip_path(&d, ContainerKind::Mp4).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), paths.len());
     }
 }

@@ -13,6 +13,9 @@ use crate::profile::{GpuProfile, ProfileSet, Vendor};
 pub struct PciGpu {
     pub vendor_id: u16,
     pub device_id: u16,
+    /// Dedicated VRAM in bytes, from `device/mem_info_vram_total`. Only the
+    /// `amdgpu` driver writes this file; it is `None` for other drivers.
+    pub vram_bytes: Option<u64>,
 }
 
 impl PciGpu {
@@ -67,9 +70,13 @@ pub fn probe_drm(drm_root: &Path) -> Vec<PciGpu> {
                 .and_then(|t| parse_hex(&t))
         };
         if let (Some(vendor_id), Some(device_id)) = (read("vendor"), read("device")) {
+            let vram_bytes = std::fs::read_to_string(path.join("device/mem_info_vram_total"))
+                .ok()
+                .and_then(|t| t.trim().parse().ok());
             let gpu = PciGpu {
                 vendor_id,
                 device_id,
+                vram_bytes,
             };
             if !out.contains(&gpu) {
                 out.push(gpu);
@@ -89,11 +96,28 @@ fn baseline_generation(vendor: Vendor) -> &'static str {
     }
 }
 
+/// The GPU that encodes: the discrete GPU on a hybrid system.
+///
+/// Only GPUs of a known vendor count. Order: NVIDIA first (NVIDIA has no
+/// integrated GPU on PC), then the most dedicated VRAM (an integrated AMD
+/// GPU reports a small value), then the lowest card number. An Intel GPU
+/// has no VRAM value, so it ranks last unless it is the only GPU.
+pub fn pick_gpu(gpus: &[PciGpu]) -> Option<&PciGpu> {
+    gpus.iter()
+        .filter(|g| g.vendor().is_some())
+        .min_by_key(|g| {
+            (
+                g.vendor() != Some(Vendor::Nvidia),
+                std::cmp::Reverse(g.vram_bytes.unwrap_or(0)),
+            )
+        })
+}
+
 /// Pick a profile.
 ///
 /// 1. `forced` (the config `profile` key) names a generation: it wins.
-/// 2. Else the first GPU of a known vendor: its PCI override, else the
-///    vendor baseline generation.
+/// 2. Else the GPU from [`pick_gpu`]: its PCI override, else the vendor
+///    baseline generation.
 pub fn resolve_profile<'a>(
     set: &'a ProfileSet,
     gpus: &[PciGpu],
@@ -105,7 +129,7 @@ pub fn resolve_profile<'a>(
             .iter()
             .find(|p| p.architecture.generation.eq_ignore_ascii_case(generation));
     }
-    let gpu = gpus.iter().find(|g| g.vendor().is_some())?;
+    let gpu = pick_gpu(gpus)?;
     let vendor = gpu.vendor()?;
     // TODO(M3+): live capability probe goes here. Query NVENC caps
     // (NV_ENC_CAPS_NUM_MAX_BFRAMES, codec support) or VA-API config
@@ -149,12 +173,14 @@ mod tests {
         let tu117 = PciGpu {
             vendor_id: 0x10de,
             device_id: 0x1f82,
+            vram_bytes: None,
         };
         let p = resolve_profile(&set, &[tu117], None).unwrap();
         assert_eq!(p.architecture.generation, "volta_tu117");
         let unknown_nv = PciGpu {
             vendor_id: 0x10de,
             device_id: 0xffff,
+            vram_bytes: None,
         };
         let p = resolve_profile(&set, &[unknown_nv], None).unwrap();
         assert_eq!(p.architecture.generation, "turing");
@@ -163,7 +189,58 @@ mod tests {
         let arm = PciGpu {
             vendor_id: 0x13b5,
             device_id: 1,
+            vram_bytes: None,
         };
         assert!(resolve_profile(&set, &[arm], None).is_none());
+    }
+
+    fn gpu(vendor_id: u16, device_id: u16, vram_bytes: Option<u64>) -> PciGpu {
+        PciGpu {
+            vendor_id,
+            device_id,
+            vram_bytes,
+        }
+    }
+
+    #[test]
+    fn hybrid_picks_the_discrete_gpu() {
+        let set = ProfileSet::builtin();
+        // Ryzen iGPU on card0, RTX 2060 on card1.
+        let igpu = gpu(0x1002, 0x1638, Some(512 << 20));
+        let rtx = gpu(0x10de, 0x1f08, None);
+        assert_eq!(pick_gpu(&[igpu, rtx]), Some(&rtx));
+        assert_eq!(pick_gpu(&[rtx, igpu]), Some(&rtx));
+        let p = resolve_profile(&set, &[igpu, rtx], None).unwrap();
+        assert_eq!(p.architecture.vendor, Vendor::Nvidia);
+        // Intel iGPU on card0, NVIDIA on card1.
+        let intel = gpu(0x8086, 0x9a49, None);
+        assert_eq!(pick_gpu(&[intel, rtx]), Some(&rtx));
+        // AMD iGPU and AMD dGPU: the larger VRAM wins.
+        let rx = gpu(0x1002, 0x73bf, Some(16 << 30));
+        assert_eq!(pick_gpu(&[igpu, rx]), Some(&rx));
+        // Unknown vendors are skipped.
+        let arm = gpu(0x13b5, 1, None);
+        assert_eq!(pick_gpu(&[arm, intel]), Some(&intel));
+        assert_eq!(pick_gpu(&[arm]), None);
+        // Equal rank: the first card stays.
+        let a = gpu(0x8086, 1, None);
+        let b = gpu(0x8086, 2, None);
+        assert_eq!(pick_gpu(&[a, b]), Some(&a));
+    }
+
+    #[test]
+    fn reads_vram_from_sysfs() {
+        let tmp = tempfile::tempdir().unwrap();
+        card(tmp.path(), "card0", "0x1002\n", "0x1638\n");
+        std::fs::write(
+            tmp.path().join("card0/device/mem_info_vram_total"),
+            "536870912\n",
+        )
+        .unwrap();
+        card(tmp.path(), "card1", "0x10de\n", "0x1f08\n");
+        let gpus = probe_drm(tmp.path());
+        assert_eq!(gpus[0].vram_bytes, Some(536_870_912));
+        assert_eq!(gpus[1].vram_bytes, None);
+        assert_eq!(pick_gpu(&gpus), Some(&gpus[1]));
     }
 }
