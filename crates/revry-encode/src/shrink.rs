@@ -714,7 +714,7 @@ impl AudioReenc {
 
     fn encode_blocks(&mut self, out: &mut dyn PacketSink, pad: bool) -> Result<(), ShrinkError> {
         let block = AUDIO_FRAME * AUDIO_CHANNELS;
-        if pad && !self.pending.is_empty() && self.pending.len() % block != 0 {
+        if pad && !self.pending.is_empty() && !self.pending.len().is_multiple_of(block) {
             let n = block - self.pending.len() % block;
             self.pending.extend(std::iter::repeat_n(0.0, n));
         }
