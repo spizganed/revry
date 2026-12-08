@@ -5,8 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Revry background daemon (stub)."
+description = "Revry background daemon."
 
 [[bin]]
 name = "revry-daemon"
 path = "src/main.rs"
+
+[dependencies]
+revry-core.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

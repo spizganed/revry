@@ -10,3 +10,8 @@ description = "Revry core: config, GPU profiles, profile resolver."
 [dependencies]
 serde.workspace = true
 toml.workspace = true
+postcard.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -33,6 +33,20 @@ Profile resolve:
 1. A PCI ID override match wins.
 2. Else the resolver matches vendor and generation.
 
+## IPC
+
+The daemon listens on a Unix domain socket. Clients are `revry` and `revry-ui`. The code is in `crates/revry-core/src/ipc.rs`.
+
+- Path: `$XDG_RUNTIME_DIR/revry/daemon.sock`. If the variable is unset, the path is `/tmp/revry-$UID/daemon.sock`. The daemon creates the directory with mode 0700.
+- Frame: a `u32` little-endian length, then a `postcard` payload. The maximum payload is 1 MiB. Both sides reject a larger frame.
+- Requests: `Clip`, `Status`, `Pause`, `Resume`, `Shutdown`.
+- Responses: `Ok`, `Status { buffering, paused, buffer_seconds }`, `Error(String)`.
+- The daemon answers each request with one response. One connection can carry many requests.
+- The daemon runs one thread for each client. State is behind a `Mutex`.
+- At start, the daemon removes an old socket file only if no daemon answers on it. If a daemon answers, the new daemon exits with an error.
+- On SIGINT or SIGTERM, the daemon removes the socket and exits.
+- If the daemon is not running, `revry` prints an error and exits with code 1.
+
 ## Why this design
 
 - The daemon and the UI are separate processes. The UI costs nothing when closed. See `docs/adr/001-split-daemon.md`.

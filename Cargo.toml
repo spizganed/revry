@@ -13,6 +13,11 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+clap = { version = "4", features = ["derive"] }
+signal-hook = "0.3"
+libc = "0.2"
+tempfile = "3"
 revry-core = { path = "crates/revry-core" }
 revry-capture = { path = "crates/revry-capture" }
 revry-audio = { path = "crates/revry-audio" }
