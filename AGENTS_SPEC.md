@@ -15,7 +15,7 @@ This project is built inside **T3 Code** using:
 
 ### Worker Routing Policy (For Antigravity)
 - **Opus 5.5 (Medium):** Hard systems architecture, zero-copy DMA-BUF/PipeWire/NVENC/VA-API FFI pipelines, custom GPUI Window Composition native video presenter (Wayland subsurface / X11 child window / Win32 HWND + Vulkan/EGL), concurrency/ring-buffer safety, and debugging complex failures.
-- **Sonnet 5.5 (Medium):** Standard crate implementation, IPC handlers, `gpui-kit` 0.12 UI views/components, `rclone` bridge, integration tests, and CI/packaging scripts.
+- **Sonnet 5.5 (Medium):** Standard crate implementation, IPC handlers, `gpui-kit` 0.13 UI views/components, `rclone` bridge, integration tests, and CI/packaging scripts.
 - **Haiku 5.5 (Medium):** Boilerplate scaffolding, TOML GPU profiles, `FAQ.md` / `CONTRIBUTING.md` / ADR templates, `cargo fmt` / clippy fixes, and simple unit tests.
 
 ### Zero-Manual-Work Bootstrap Rule (`gh` CLI)
@@ -27,11 +27,11 @@ The host machine's GitHub CLI (`gh`) is **already authenticated**. During **M0**
 5. Create GitHub Milestone labels (`M0`–`M6`) and initial tracking issues if helpful.
 
 ### Hard Engineering Constraints (Never Violate)
-1. **100% Pure Rust — Zero Web Engines & Zero Flutter:** No Electron, CEF, WebView2, Tauri, or Flutter/Dart. Native GPU-accelerated UI (`gpui-kit` 0.12) only.
+1. **100% Pure Rust — Zero Web Engines & Zero Flutter:** No Electron, CEF, WebView2, Tauri, or Flutter/Dart. Native GPU-accelerated UI (`gpui-kit` 0.13) only.
 2. **No OBS Fork:** Do NOT wrap or strip `libobs`. Build a lean, purpose-built capture and encoding pipeline.
 3. **No In-Game Overlays (V1 Linux / likely V2 Windows):** Prevents anti-cheat conflicts and X11/Wayland/DE fragmentation. Save confirmation uses a low-latency bundled audio chime (`rodio`) + optional native desktop notification.
 4. **Local-First Storage:** No proprietary cloud servers. Clips save directly to a user-chosen local directory (`~/Videos/Revry` default). Cloud/NAS uploads are strictly opt-in using user-owned accounts.
-5. **No `chrono` Crate:** Use `jiff` for all date/time operations to stay aligned with `gpui-kit` 0.12 and avoid `RUSTSEC-2026-0543`.
+5. **No `chrono` Crate:** Use `jiff` for all date/time operations to stay aligned with `gpui-kit` 0.13 and avoid `RUSTSEC-2026-0543`.
 6. **SDE/STE Gate:** No milestone is complete until `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and the milestone's STE verification criteria pass.
 
 ---
@@ -72,7 +72,7 @@ revry/
 │   ├── revry-cloud/            # Managed rclone bridge (OAuth browser flow + NAS SFTP/WebDAV/SMB/S3)
 │   ├── revry-cli/              # Lightweight `revry` CLI binary (`revry clip`, `revry status`, `revry ui`)
 │   ├── revry-daemon/           # Always-on headless tray daemon + global hotkeys + rodio save cue + IPC server
-│   └── revry-ui/               # On-demand gpui-kit 0.12 GUI (exits completely on window close)
+│   └── revry-ui/               # On-demand gpui-kit 0.13 GUI (exits completely on window close)
 └── packaging/
     ├── linux/                  # .desktop, cargo-packager (AppImage/.deb), cargo-generate-rpm (.rpm), Flatpak, AUR PKGBUILD
     └── windows/                # Inno Setup / NSIS installer script, Winget manifest template
@@ -172,19 +172,19 @@ buffer_storage = "ram"
 
 ---
 
-## 3. UI / UX Specification (`revry-ui` on `gpui-kit` 0.12)
+## 3. UI / UX Specification (`revry-ui` on `gpui-kit` 0.13)
 
 ### 3.1 Stack & Agent Guardrails
 - **Dependencies:** Disable default features so upstream `gpui-pre` is not double-compiled alongside `gpui-fast`, while keeping X11 + Wayland support enabled. Explicitly enable `test-support` in `[dev-dependencies]` so `#[gpui_kit::test]` compiles:
   ```toml
   [dependencies]
-  gpui-kit = { version = "0.12", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+  gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 
   [dev-dependencies]
-  gpui-kit = { version = "0.12", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "test-support"] }
+  gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "test-support"] }
   ```
 - **Maturity Note (Document in ADR-002):** `gpui-fast` is officially flagged as experimental; pin exact versions in `Cargo.lock` and validate visual/input regressions via `#[gpui_kit::test]`.
-- **Mandatory Worker Rule:** Before writing UI code, Claude subagents MUST consult `longbridge/gpui-kit` v0.12 docs/skills (`/gpui-kit:gpui-kit` and `/gpui-kit:gpui-kit-design-guides`) and write headless UI integration tests using `#[gpui_kit::test]`.
+- **Mandatory Worker Rule:** Before writing UI code, Claude subagents MUST consult `longbridge/gpui-kit` v0.13 docs/skills (`/gpui-kit:gpui-kit` and `/gpui-kit:gpui-kit-design-guides`) and write headless UI integration tests using `#[gpui_kit::test]`.
 - **Video Preview (Opus 5.5 Ownership):** Render hardware-decoded video frames (FFmpeg/GStreamer) into the Video Stage using `gpui-fast`'s opt-in **Window Composition** feature (supported on Linux Wayland/X11, Windows, and macOS), which embeds a native OS child view (Wayland subsurface / X11 child window / Win32 HWND) while keeping GPUI popovers, menus, and dialogs rendered cleanly above it. Because Window Composition only hosts the native child view and does not provide a video presenter, route the native surface / Vulkan-or-EGL presenter implementation to **Opus 5.5**.
 
 ### 3.2 Visual Identity ("Tactile Broadcast Hardware" — Zero AI Slop)
@@ -263,7 +263,7 @@ Execute milestones sequentially. Before starting each milestone, Antigravity wri
   - Per-app PipeWire node capture into multi-track MKV Opus + `<1s` stream-copy trimmer/track-muter + GPU 2-pass "Shrink" compressor + `ffprobe` integration tests (including VCN4 1080p AV1 container-crop verification).
 - **M3 — Headless Daemon, CLI, Hotkeys & Save Cue (`revry-daemon`, `revry-cli`):**
   - `tray-icon` (`ksni` D-Bus backend scoped to Linux), global hotkeys (Wayland `GlobalShortcuts` with `ashpd/global_shortcuts` + X11 + `revry-cli` `revry clip` IPC trigger + optional `evdev`), `rodio` save chime, local IPC server, Desktop vs Allowlist capture modes, 2-hour soak test on RTX 2060.
-- **M4 — `gpui-kit` 0.12 GUI & Tabbed Editor (`revry-ui`):**
+- **M4 — `gpui-kit` 0.13 GUI & Tabbed Editor (`revry-ui`):**
   - `gpui-fast` (`default-features = false`), 3 themes, swappable font presets, First-Launch Wizard, 3-Tier Settings, Tabbed Video/Audio editor, Window Composition native video presenter (**Opus 5.5**), `#[gpui_kit::test]` suite (`test-support` dev-dependency).
 - **M5 — Zero-Doc Cloud/NAS & Linux Releases (`revry-cloud`, `packaging/linux`):**
   - Non-interactive managed `rclone` OAuth (`create` → `update --continue`) + obscured NAS passwords + verified/user-supplied Google Drive OAuth credentials + GitHub Actions release pipeline (AppImage/`.deb` via `cargo-packager`, `.rpm` via `cargo-generate-rpm`, Flatpak, AUR).
