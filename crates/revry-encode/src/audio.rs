@@ -92,8 +92,8 @@ impl AudioEncoder {
         );
         f.set_rate(AUDIO_RATE as u32);
         let dst = f.data_mut(0);
-        for (d, s) in dst.chunks_exact_mut(4).zip(samples) {
-            d.copy_from_slice(&s.to_le_bytes());
+        for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+            *d = s.to_le_bytes();
         }
         f.set_pts(Some(
             pts_ns.rescale(Rational(1, 1_000_000_000), sample_tb()),

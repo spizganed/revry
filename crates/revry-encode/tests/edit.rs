@@ -43,7 +43,13 @@ fn make_source(path: &Path) {
 
 fn run(src: &Path, out: &Path, opts: &ExportOptions) -> Result<Vec<f64>, ExportError> {
     let mut seen = Vec::new();
-    export(src, out, opts, &mut |p| seen.push(p), &AtomicBool::new(false))?;
+    export(
+        src,
+        out,
+        opts,
+        &mut |p| seen.push(p),
+        &AtomicBool::new(false),
+    )?;
     Ok(seen)
 }
 

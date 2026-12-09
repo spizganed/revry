@@ -25,4 +25,3 @@ revry-core = { path = "crates/revry-core" }
 revry-capture = { path = "crates/revry-capture" }
 revry-audio = { path = "crates/revry-audio" }
 revry-encode = { path = "crates/revry-encode" }
-revry-cloud = { path = "crates/revry-cloud" }

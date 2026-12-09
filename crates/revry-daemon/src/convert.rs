@@ -108,7 +108,12 @@ pub fn to_video_frame<'a>(
         for y in 0..h {
             let src = &bytes[y * stride..y * stride + w * 4];
             let dst = &mut scratch[y * w * 4..(y + 1) * w * 4];
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            for (d, s) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
                 d[0] = s[order[0]];
                 d[1] = s[order[1]];
                 d[2] = s[order[2]];

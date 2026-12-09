@@ -149,7 +149,15 @@ pub fn export(
         .open(&part)
         .map_err(|e| ExportError::io(format!("create {}", part.display()), e))?;
 
-    let result = run(input, &part, Container::from_path(output), opts, progress, cancel).and_then(|()| {
+    let result = run(
+        input,
+        &part,
+        Container::from_path(output),
+        opts,
+        progress,
+        cancel,
+    )
+    .and_then(|()| {
         // Another process can make `output` after the first check.
         if output.exists() {
             return Err(ExportError::io(

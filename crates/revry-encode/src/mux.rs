@@ -42,7 +42,10 @@ impl Container {
     }
 }
 
-pub(crate) fn open_output(path: &Path, container: Container) -> Result<format::context::Output, EncodeError> {
+pub(crate) fn open_output(
+    path: &Path,
+    container: Container,
+) -> Result<format::context::Output, EncodeError> {
     Ok(format::output_as(path, container.muxer())?)
 }
 
@@ -312,7 +315,13 @@ impl Selector {
         self.start_ns
     }
 
-    pub(crate) fn pick(&mut self, i: usize, key: bool, pts_ns: Option<i64>, dts_ns: Option<i64>) -> Pick {
+    pub(crate) fn pick(
+        &mut self,
+        i: usize,
+        key: bool,
+        pts_ns: Option<i64>,
+        dts_ns: Option<i64>,
+    ) -> Pick {
         if self.done.get(i).copied().unwrap_or(true) {
             return Pick::Skip;
         }

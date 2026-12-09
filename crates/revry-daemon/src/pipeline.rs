@@ -933,7 +933,7 @@ pub fn pattern_nv12(w: usize, h: usize, i: u64, out: &mut Vec<u8>) {
         }
     }
     for (r, row) in uv.chunks_mut(w).enumerate() {
-        for pair in row.chunks_exact_mut(2) {
+        for pair in row.as_chunks_mut::<2>().0 {
             pair[0] = (64 + (r + shift / 2) % 128) as u8;
             pair[1] = (192 - (i as usize % 128)) as u8;
         }
