@@ -11,6 +11,7 @@ description = "Revry encode: encoder backends, replay ring buffer and stream-cop
 revry-core = { workspace = true }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "filter", "format", "software-scaling", "software-resampling"] }
 libc.workspace = true
+log.workspace = true
 # libEGL and libcuda load at run time, so the binary runs without them.
 libloading = "0.8"
 

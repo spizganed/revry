@@ -270,3 +270,24 @@ fn every_option_set_opens() {
     assert!(opened > 0, "no option set opened");
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn probe_reports_nvenc_caps() {
+    let _gpu = gpu();
+    let started = Instant::now();
+    let caps = revry_encode::probe(Vendor::Nvidia).expect("an NVENC encoder opens");
+    println!("probe: {caps:?} in {:?}", started.elapsed());
+    assert!(caps.h264 && caps.hevc, "every NVENC GPU has H.264 and HEVC");
+    assert!(caps.max_bframes <= 2);
+    // The probe leaves no session open: the recording encoder opens next.
+    let p = turing();
+    let generation = caps.generation(Vendor::Nvidia).expect("a generation");
+    println!("generation: {generation}");
+    let mut p = ProfileSet::builtin()
+        .resolve(Vendor::Nvidia, generation, None)
+        .unwrap_or(&p)
+        .clone();
+    p.recommended.b_frames = revry_core::effective_b_frames(&p, caps.max_bframes);
+    drop(open(&p));
+}

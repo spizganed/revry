@@ -10,6 +10,7 @@ pub mod encoder;
 pub mod frame;
 pub mod gpu;
 pub mod mux;
+pub mod probe;
 pub mod shrink;
 
 use std::fmt;
@@ -22,6 +23,7 @@ pub use encoder::Encoder;
 pub use frame::{EncodedPacket, PixelFormat, Plane, TIME_BASE_DEN, VideoFrame};
 pub use gpu::{GpuFrame, Importer};
 pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, trim};
+pub use probe::probe;
 pub use shrink::{
     AudioPlan, BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget,
     has_encoder, plan_bitrate, shrink,

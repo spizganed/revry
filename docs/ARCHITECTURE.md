@@ -32,7 +32,7 @@ Profile resolve:
 
 1. The config key `profile` (a generation name) wins.
 2. Else a PCI ID override match of the selected GPU wins. `pick_gpu` selects one GPU of a known vendor: NVIDIA first, then the most VRAM (`mem_info_vram_total`), then the lowest card number. On a hybrid system this selects the discrete GPU.
-3. Else the resolver takes the baseline generation of the vendor (NVIDIA `turing`, AMD `rdna2`, Intel `qsv`). The live encoder probe (NVENC caps, VA-API attributes) will replace this step; the TODO is in `revry_core::gpu::resolve_profile`.
+3. Else the generation that the live encoder probe shows. `revry_encode::probe` (`probe.rs`) opens a 256x256 encoder for H.264, HEVC and AV1 (`*_nvenc` on NVIDIA, `*_vaapi` on AMD and Intel) and closes each at once, so no NVENC session stays open when the recording encoder opens. On NVIDIA it also opens HEVC with 2, then 1 B-frames to find the B-frame limit. FFmpeg does not show `NV_ENC_CAPS_*`, so a failed open is the signal (ADR 004). `EncoderCaps::generation` maps the caps: NVIDIA AV1 is `ada`, HEVC with B-frames is `turing`, HEVC without is `volta_tu117`; AMD AV1 is `rdna3`. Caps that decide nothing, or no result (no GPU, FFmpeg without the encoders), give the vendor baseline (NVIDIA `turing`, AMD `rdna2`, Intel `qsv`). The daemon runs the probe once at start (`pipeline_spec`) and the result stays in the process. It lowers `recommended.b_frames` of the profile to the probed limit, so the recording encoder and Shrink never ask for more. The PCI override and the config key still win over the caps.
 
 ## Encode
 

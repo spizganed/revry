@@ -1,8 +1,8 @@
 //! GPU prober: PCI IDs from `/sys/class/drm`, and the profile pick.
 //!
 //! The prober reads `card*/device/vendor` and `card*/device/device`.
-//! Live encoder probing (NVENC caps, VA-API config attributes) is a later
-//! step; see the TODO in [`resolve_profile`].
+//! The live encoder probe lives in `revry-encode` (it opens real encoders
+//! through FFmpeg). Its result, [`EncoderCaps`], comes in here as plain data.
 
 use std::path::Path;
 
@@ -86,6 +86,39 @@ pub fn probe_drm(drm_root: &Path) -> Vec<PciGpu> {
     out
 }
 
+/// What the GPU encoders can do, from the live probe in `revry-encode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderCaps {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+    /// Most B-frames the HEVC encoder (H.264 without HEVC) accepts, up to
+    /// the most that any profile asks for. `u32::MAX` when not probed
+    /// (VA-API).
+    pub max_bframes: u32,
+}
+
+impl EncoderCaps {
+    /// Generation that these caps show, or `None` when they do not tell
+    /// (the caller then uses the vendor baseline).
+    ///
+    /// - NVIDIA: AV1 encode is Ada or newer. Else HEVC with B-frames is
+    ///   Turing or newer (Ampere has the same encoder as Turing, so only a
+    ///   PCI override or the config picks `ampere`). HEVC without B-frames
+    ///   is the `volta_tu117` encoder (also Pascal).
+    /// - AMD: AV1 encode is VCN4 or newer, `rdna3`.
+    /// - Intel: no caps change the profile.
+    pub fn generation(&self, vendor: Vendor) -> Option<&'static str> {
+        match vendor {
+            Vendor::Nvidia if self.av1 => Some("ada"),
+            Vendor::Nvidia if self.hevc && self.max_bframes == 0 => Some("volta_tu117"),
+            Vendor::Nvidia if self.hevc => Some("turing"),
+            Vendor::Amd if self.av1 => Some("rdna3"),
+            _ => None,
+        }
+    }
+}
+
 /// Generation to try when no PCI override matches and no live probe ran.
 /// These are the reference baselines of each vendor.
 fn baseline_generation(vendor: Vendor) -> &'static str {
@@ -116,12 +149,13 @@ pub fn pick_gpu(gpus: &[PciGpu]) -> Option<&PciGpu> {
 /// Pick a profile.
 ///
 /// 1. `forced` (the config `profile` key) names a generation: it wins.
-/// 2. Else the GPU from [`pick_gpu`]: its PCI override, else the vendor
-///    baseline generation.
+/// 2. Else the GPU from [`pick_gpu`]: its PCI override, else the generation
+///    that the live `caps` show, else the vendor baseline generation.
 pub fn resolve_profile<'a>(
     set: &'a ProfileSet,
     gpus: &[PciGpu],
     forced: Option<&str>,
+    caps: Option<&EncoderCaps>,
 ) -> Option<&'a GpuProfile> {
     if let Some(generation) = forced {
         return set
@@ -131,11 +165,10 @@ pub fn resolve_profile<'a>(
     }
     let gpu = pick_gpu(gpus)?;
     let vendor = gpu.vendor()?;
-    // TODO(M3+): live capability probe goes here. Query NVENC caps
-    // (NV_ENC_CAPS_NUM_MAX_BFRAMES, codec support) or VA-API config
-    // attributes, map them to a generation, and pass `max_bframes` to
-    // `revry_encode::candidates`.
-    set.resolve(vendor, baseline_generation(vendor), Some(&gpu.pci_id()))
+    let pci = gpu.pci_id();
+    caps.and_then(|c| c.generation(vendor))
+        .and_then(|g| set.resolve(vendor, g, Some(&pci)))
+        .or_else(|| set.resolve(vendor, baseline_generation(vendor), Some(&pci)))
 }
 
 #[cfg(test)]
@@ -175,23 +208,87 @@ mod tests {
             device_id: 0x1f82,
             vram_bytes: None,
         };
-        let p = resolve_profile(&set, &[tu117], None).unwrap();
+        let p = resolve_profile(&set, &[tu117], None, None).unwrap();
         assert_eq!(p.architecture.generation, "volta_tu117");
         let unknown_nv = PciGpu {
             vendor_id: 0x10de,
             device_id: 0xffff,
             vram_bytes: None,
         };
-        let p = resolve_profile(&set, &[unknown_nv], None).unwrap();
+        let p = resolve_profile(&set, &[unknown_nv], None, None).unwrap();
         assert_eq!(p.architecture.generation, "turing");
-        let p = resolve_profile(&set, &[unknown_nv], Some("ada")).unwrap();
+        let p = resolve_profile(&set, &[unknown_nv], Some("ada"), None).unwrap();
         assert_eq!(p.architecture.generation, "ada");
         let arm = PciGpu {
             vendor_id: 0x13b5,
             device_id: 1,
             vram_bytes: None,
         };
-        assert!(resolve_profile(&set, &[arm], None).is_none());
+        assert!(resolve_profile(&set, &[arm], None, None).is_none());
+    }
+
+    fn caps(h264: bool, hevc: bool, av1: bool, max_bframes: u32) -> EncoderCaps {
+        EncoderCaps {
+            h264,
+            hevc,
+            av1,
+            max_bframes,
+        }
+    }
+
+    #[test]
+    fn caps_map_to_generations() {
+        use Vendor::*;
+        assert_eq!(caps(true, true, true, 2).generation(Nvidia), Some("ada"));
+        assert_eq!(
+            caps(true, true, false, 2).generation(Nvidia),
+            Some("turing")
+        );
+        assert_eq!(
+            caps(true, true, false, 1).generation(Nvidia),
+            Some("turing")
+        );
+        assert_eq!(
+            caps(true, true, false, 0).generation(Nvidia),
+            Some("volta_tu117")
+        );
+        assert_eq!(caps(true, false, false, 0).generation(Nvidia), None);
+        assert_eq!(
+            caps(true, true, true, u32::MAX).generation(Amd),
+            Some("rdna3")
+        );
+        assert_eq!(caps(true, true, false, u32::MAX).generation(Amd), None);
+        assert_eq!(caps(true, true, true, u32::MAX).generation(Intel), None);
+    }
+
+    #[test]
+    fn caps_pick_the_profile() {
+        let set = ProfileSet::builtin();
+        let unknown_nv = gpu(0x10de, 0xffff, None);
+        let pick = |c: EncoderCaps| {
+            resolve_profile(&set, &[unknown_nv], None, Some(&c))
+                .unwrap()
+                .architecture
+                .generation
+                .clone()
+        };
+        assert_eq!(pick(caps(true, true, true, 2)), "ada");
+        assert_eq!(pick(caps(true, true, false, 0)), "volta_tu117");
+        // No signal: the baseline.
+        assert_eq!(pick(caps(true, false, false, 0)), "turing");
+        // A PCI override still wins over the caps.
+        let tu117 = gpu(0x10de, 0x1f82, None);
+        let p = resolve_profile(&set, &[tu117], None, Some(&caps(true, true, true, 2))).unwrap();
+        assert_eq!(p.architecture.generation, "volta_tu117");
+        // The config wins over the caps.
+        let p = resolve_profile(
+            &set,
+            &[unknown_nv],
+            Some("turing"),
+            Some(&caps(true, true, true, 2)),
+        )
+        .unwrap();
+        assert_eq!(p.architecture.generation, "turing");
     }
 
     fn gpu(vendor_id: u16, device_id: u16, vram_bytes: Option<u64>) -> PciGpu {
@@ -210,7 +307,7 @@ mod tests {
         let rtx = gpu(0x10de, 0x1f08, None);
         assert_eq!(pick_gpu(&[igpu, rtx]), Some(&rtx));
         assert_eq!(pick_gpu(&[rtx, igpu]), Some(&rtx));
-        let p = resolve_profile(&set, &[igpu, rtx], None).unwrap();
+        let p = resolve_profile(&set, &[igpu, rtx], None, None).unwrap();
         assert_eq!(p.architecture.vendor, Vendor::Nvidia);
         // Intel iGPU on card0, NVIDIA on card1.
         let intel = gpu(0x8086, 0x9a49, None);

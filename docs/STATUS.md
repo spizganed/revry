@@ -27,17 +27,13 @@ The spec is `AGENTS_SPEC.md`. The structure is in `docs/ARCHITECTURE.md`.
 
 ## Next steps
 
-1. On the PC (CachyOS, KDE, RTX 2060), run these hardware tests:
-   - `cargo run -p revry-capture --example probe`: portal dialog, restore token, DMA-BUF or SHM path, timestamps.
-   - NVENC encode from real capture frames.
+1. Hardware tests on the PC (CachyOS, KDE Plasma 6.8 Wayland, RTX 2060) that pass: capture probe (DMA-BUF, 62.7 fps), restore token, NVENC encode from real capture, GlobalShortcuts (needs the installed desktop file), tray menu with pause and resume, `revry shrink` with NVENC during recording. Still to run:
    - Real PipeWire per-app capture with one app on each track.
-   - GlobalShortcuts on KDE, X11 key repeat, and the tray icon (also the halted state after a portal cancel).
-   - `revry shrink` with NVENC.
-   - The 2 h soak test: `docs/test-plans/m3-soak.md`.
+   - X11 key repeat, and the halted state after a portal cancel.
+   - The soak test (`docs/test-plans/m3-soak.md`) after the frame rate and CPU fixes. A 32 min run on 2026-12-09 found an uncapped frame rate (about 99 fps at 60 fps config), CPU 6.7 % to 8.6 %, and an RSS growth after pause and resume.
 2. Test the VA-API path (DMA-BUF capture and CPU frame upload) on AMD or Intel hardware. Nobody has this hardware now.
-3. Add the live NVENC capability probe (the TODO in `revry_core::gpu::resolve_profile`).
-4. Start M4: `gpui-kit` UI, 3 themes, wizard, settings, editor. Load the `ui-ux` skill first. Build and test the UI on the PC, because the phone has no GPU display.
-5. Release-time packaging steps: create the tag, generate `cargo-sources.json` for the Flatpak, set the AUR sums, add `.SRCINFO`, and run the `cargo packager` and `generate-rpm` builds once.
+3. Start M4: `gpui-kit` UI, 3 themes, wizard, settings, editor. Load the `ui-ux` skill first. Build and test the UI on the PC, because the phone has no GPU display.
+4. Release-time packaging steps: create the tag, generate `cargo-sources.json` for the Flatpak, set the AUR sums, add `.SRCINFO`, and run the `cargo packager` and `generate-rpm` builds once.
 
 Known limits:
 

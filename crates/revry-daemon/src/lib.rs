@@ -87,8 +87,18 @@ pub fn pipeline_spec(opts: &Options) -> Result<PipelineSpec, String> {
         None => {
             let set = ProfileSet::builtin();
             let gpus = revry_core::gpu::probe_drm(Path::new("/sys/class/drm"));
-            let p = revry_core::gpu::resolve_profile(&set, &gpus, opts.config.profile.as_deref())
-                .ok_or_else(|| {
+            // The probe opens real encoders: run it once here, before the
+            // recording encoder opens.
+            let caps = revry_core::gpu::pick_gpu(&gpus)
+                .and_then(|g| g.vendor())
+                .and_then(revry_encode::probe);
+            let p = revry_core::gpu::resolve_profile(
+                &set,
+                &gpus,
+                opts.config.profile.as_deref(),
+                caps.as_ref(),
+            )
+            .ok_or_else(|| {
                 format!(
                     "no GPU profile for {:?} (set `profile` in {})",
                     gpus.iter().map(|g| g.pci_id()).collect::<Vec<_>>(),
@@ -96,7 +106,13 @@ pub fn pipeline_spec(opts: &Options) -> Result<PipelineSpec, String> {
                 )
             })?;
             log::info!("profile: {}", p.architecture.generation);
-            (p.clone(), BackendPreference::Auto, Source::Capture)
+            // Clamp the B-frames to the probed limit. Every encoder open
+            // (recording and Shrink) takes the profile from the spec.
+            let mut p = p.clone();
+            if let Some(c) = &caps {
+                p.recommended.b_frames = revry_core::effective_b_frames(&p, c.max_bframes);
+            }
+            (p, BackendPreference::Auto, Source::Capture)
         }
     };
     let buffer_seconds = opts

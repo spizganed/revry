@@ -1726,6 +1726,7 @@ dependencies = [
  "ffmpeg-next",
  "libc",
  "libloading",
+ "log",
  "revry-core",
  "serde_json",
  "tempfile",
