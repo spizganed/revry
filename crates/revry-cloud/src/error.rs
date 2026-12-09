@@ -18,6 +18,8 @@ pub enum CloudError {
     OAuth(String),
     /// A call ran longer than its limit. The process is killed.
     Timeout(&'static str),
+    /// The caller cancelled an upload. The process is killed.
+    Cancelled,
 }
 
 impl fmt::Display for CloudError {
@@ -38,6 +40,7 @@ impl fmt::Display for CloudError {
             Self::Parse(m) => write!(f, "cannot read rclone output: {m}"),
             Self::OAuth(m) => write!(f, "oauth failed: {m}"),
             Self::Timeout(what) => write!(f, "timeout: {what}"),
+            Self::Cancelled => write!(f, "upload cancelled"),
         }
     }
 }

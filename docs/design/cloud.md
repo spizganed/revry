@@ -47,12 +47,23 @@ The obscured value is not encryption. It is visible in the process list for a sh
 
 `test_connection` runs `rclone lsd remote:path` with `--contimeout`, `--timeout` and an outer kill timer.
 
+## Remotes
+
+- `list_remotes()` runs `rclone listremotes`. It returns the remote names without the trailing `:`, sorted. Empty lines are skipped.
+- `remove_remote(name)` runs `rclone config delete <name>`. A missing remote is not an error.
+- `remote_label(name)` maps `revry_drive` to "Google Drive", and so on for the other Revry names. Any other name stays as it is. `OAuthProvider::label`, `NasKind::label` and the `ALL` arrays give the same names for the "Connect a provider" list.
+
 ## Upload
 
-`upload(local_file, remote, folder, on_progress)` runs `rclone copyto <file> <remote>:<folder>/<name> --use-json-log --stats 1s -v`.
+`upload(local_file, remote, folder, on_progress, cancel)` runs `rclone copyto <file> <remote>:<folder>/<name> --use-json-log --stats 1s -v`.
 
 rclone prints stats at info level, so `-v` is required. Each stats line is JSON on stderr. The `stats` object has `bytes`, `totalBytes`, `speed` and `eta` (can be null). Revry maps it to `Progress`. An `error` level line becomes the error message if rclone exits with a failure.
 
+A helper thread reads stderr and sends the parsed lines over a channel. The calling thread runs `on_progress` and checks the `cancel` flag about every 50 ms. When the flag is true, Revry kills and reaps rclone and returns `CloudError::Cancelled` ("upload cancelled"). It does not wait for the helper thread.
+
 ## Tests
 
-`tests/fixtures/fake-rclone.sh` prints canned JSON and logs its arguments. The tests need no network and no real rclone.
+`tests/fixtures/fake-rclone.sh` prints canned JSON and logs its arguments. The tests need no network and no real rclone. The UI tests use the same file.
+
+- `config create <name> <type>` appends `[<name>]` and `type = <type>` to the config file. `config delete <name>` removes that section. `listremotes` prints `<name>:` for each section.
+- `copyto` logs the source and its own `pid`. A source path with `fail` prints an error and exits 1. A source path with `slow` prints a stats line every 0.3 s for about 6 s, so a test can cancel it.

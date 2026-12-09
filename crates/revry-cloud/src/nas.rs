@@ -14,6 +14,18 @@ pub enum NasKind {
 }
 
 impl NasKind {
+    pub const ALL: [Self; 4] = [Self::Sftp, Self::WebDav, Self::Smb, Self::S3];
+
+    /// The name to show in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sftp => "SFTP",
+            Self::WebDav => "WebDAV",
+            Self::Smb => "SMB",
+            Self::S3 => "S3",
+        }
+    }
+
     pub fn rclone_type(self) -> &'static str {
         match self {
             Self::Sftp => "sftp",

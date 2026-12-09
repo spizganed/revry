@@ -29,6 +29,9 @@ struct Args {
     /// Run one Shrink job for the parent daemon (internal)
     #[arg(long = "shrink-job", hide = true)]
     shrink_job: bool,
+    /// Play the save chime once and exit (internal; the UI cue preview)
+    #[arg(long = "play-cue", hide = true)]
+    play_cue: bool,
 }
 
 fn main() -> ExitCode {
@@ -36,6 +39,10 @@ fn main() -> ExitCode {
     let args = Args::parse();
     if args.shrink_job {
         return revry_daemon::shrink_job::run_child();
+    }
+    if args.play_cue {
+        revry_daemon::cue::play_chime();
+        return ExitCode::SUCCESS;
     }
     let config_path = args.config.unwrap_or_else(revry_core::config::config_path);
     let config = match Config::load(&config_path) {
@@ -77,5 +84,18 @@ fn main() -> ExitCode {
     run(&listener, &daemon, opts.desktop);
     let _ = std::fs::remove_file(&path);
     log::info!("stopped");
+    if daemon.restart_requested() {
+        // Same PID, so a service manager keeps supervising the daemon.
+        use std::os::unix::process::CommandExt;
+        let err = std::env::current_exe().map(|exe| {
+            std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .exec()
+        });
+        match err {
+            Ok(e) | Err(e) => log::error!("restart: cannot start again: {e}"),
+        }
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

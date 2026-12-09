@@ -103,6 +103,11 @@ pub struct Palette {
     pub signal_text: u32,
     /// Emerald fill, only for "Recommended".
     pub recommended: u32,
+    /// The Emerald fill under the pointer or pressed.
+    pub recommended_hover: u32,
+    /// Text on the Emerald fill. Dark in every theme, because white on
+    /// Emerald is below 3:1.
+    pub recommended_text: u32,
     /// Error text.
     pub danger_text: u32,
     /// Keyboard focus ring.
@@ -115,6 +120,8 @@ pub struct Palette {
 
 const SIGNAL_VERMILION: u32 = 0xFF453A;
 const EMERALD: u32 = 0x22C55E;
+const EMERALD_HOVER: u32 = 0x16A34A;
+const EMERALD_TEXT: u32 = 0x052E16;
 
 impl ThemeName {
     pub fn palette(self) -> Palette {
@@ -131,6 +138,8 @@ impl ThemeName {
                 signal: SIGNAL_VERMILION,
                 signal_text: SIGNAL_VERMILION,
                 recommended: EMERALD,
+                recommended_hover: EMERALD_HOVER,
+                recommended_text: EMERALD_TEXT,
                 danger_text: 0xFF6B61,
                 focus: 0xF4F4F5,
                 stage: 0x000000,
@@ -148,6 +157,8 @@ impl ThemeName {
                 signal: SIGNAL_VERMILION,
                 signal_text: 0xFF7A70,
                 recommended: EMERALD,
+                recommended_hover: EMERALD_HOVER,
+                recommended_text: EMERALD_TEXT,
                 danger_text: 0xFF8A80,
                 focus: 0xF2F3F5,
                 stage: 0x000000,
@@ -165,6 +176,8 @@ impl ThemeName {
                 signal: SIGNAL_VERMILION,
                 signal_text: 0xC4291F,
                 recommended: EMERALD,
+                recommended_hover: EMERALD_HOVER,
+                recommended_text: EMERALD_TEXT,
                 danger_text: 0xB42318,
                 focus: 0x18181B,
                 stage: 0x0B0B0D,
@@ -297,6 +310,31 @@ pub mod size {
     pub const POPOVER_W: Rems = rems(19.);
     /// Number field of the custom Shrink size.
     pub const NUMBER_W: Rems = rems(5.);
+    /// Width of the wizard card.
+    pub const SETUP_W: Rems = rems(44.);
+    /// Height of the wizard card body, so Back and Next do not move
+    /// between steps.
+    pub const SETUP_BODY_H: Rems = rems(24.);
+    /// Category list of the settings page.
+    pub const SETTINGS_NAV: Rems = rems(14.);
+    /// Widest settings content column.
+    pub const SETTINGS_W: Rems = rems(46.);
+    /// Label column of a settings row.
+    pub const LABEL_W: Rems = rems(11.);
+    /// Text field of a settings row (folder, host, app name).
+    pub const FIELD_W: Rems = rems(20.);
+    /// A segment with a longer label (durations, quality, providers).
+    pub const SEGMENT_WIDE_W: Rems = rems(5.5);
+    /// A provider segment of the cloud panel ("Google Drive").
+    pub const PROVIDER_W: Rems = rems(6.5);
+    /// A theme segment of Appearance ("Studio Charcoal").
+    pub const THEME_W: Rems = rems(9.);
+    /// A type preset segment of Appearance ("Ubuntu + Cascadia Mono").
+    pub const PRESET_W: Rems = rems(13.);
+    /// Label column inside the cloud panel.
+    pub const NAS_LABEL_W: Rems = rems(6.);
+    /// Height of the step progress marks of the wizard.
+    pub const STEP_LINE: Pixels = px(2.);
     /// Largest decoded picture. The decoder scales to the picture size on
     /// screen and never above this.
     pub const PICTURE_MAX_PX: (u32, u32) = (3840, 2160);
@@ -519,6 +557,9 @@ mod tests {
                     );
                 }
             }
+            // Text on the Recommended button, at rest and under the pointer.
+            assert!(contrast(p.recommended_text, p.recommended) >= 4.5);
+            assert!(contrast(p.recommended_text, p.recommended_hover) >= 4.5);
             // Text on the video stage (the stage overlay and messages).
             assert!(contrast(0xF4F4F5, p.stage) >= 4.5);
         }

@@ -18,6 +18,17 @@ pub enum OAuthProvider {
 }
 
 impl OAuthProvider {
+    pub const ALL: [Self; 3] = [Self::Drive, Self::Dropbox, Self::OneDrive];
+
+    /// The name to show in the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Drive => "Google Drive",
+            Self::Dropbox => "Dropbox",
+            Self::OneDrive => "OneDrive",
+        }
+    }
+
     /// The rclone backend type.
     pub fn rclone_type(self) -> &'static str {
         match self {

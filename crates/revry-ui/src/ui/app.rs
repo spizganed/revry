@@ -7,28 +7,41 @@ use std::time::{Instant, SystemTime};
 
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Animation, AnimationExt, AppContext, Context, Entity, FocusHandle, FontWeight,
+    Animation, AnimationExt, AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, UniformListScrollHandle,
     Window, div, img, uniform_list,
 };
-use revry_core::ipc::Request;
+use revry_core::Config;
+use revry_core::ipc::{DaemonInfo, Request, Response};
 
+use super::setup::{Mode, Setup, SetupEvent, SetupOptions};
 use super::stage::{EmptyHint, Stage, StageClip, StageEvent};
+use super::stage::reveal;
 use super::widgets::{dot, message};
 use super::*;
 use crate::daemon::{self, DaemonState, FooterAction, Tone};
 use crate::library::{self, Clip, ScanError, detail_line};
 use crate::prefs::Prefs;
+use crate::setup::{Category, Step};
 use crate::thumbs::{self, ClipMeta};
 use crate::tokens::{
     DAEMON_START_TIMEOUT, Look, Motion, STATUS_POLL, ThemeName, TypePreset, size, space, text,
 };
+
+/// What fills the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// The library and the stage.
+    Main,
+    /// The first-launch wizard.
+    Wizard,
+    Settings,
+}
 
 /// Library load state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +71,13 @@ pub struct RevryApp {
     toggles: u32,
     /// Clips that wait for a thumbnail. The thumbnail tasks read it.
     thumbs: async_channel::Sender<Clip>,
+    screen: Screen,
+    /// The wizard or the settings page. The settings page stays alive when
+    /// the user goes back to the clips, so unsaved changes stay.
+    setup: Option<Entity<Setup>>,
+    /// What the daemon reported on `Info`, once it runs.
+    info: Option<DaemonInfo>,
+    _setup_events: Option<gpui_kit::Subscription>,
     _tasks: Vec<Task<()>>,
     _stage_events: gpui_kit::Subscription,
 }
@@ -67,9 +87,19 @@ impl RevryApp {
         let hint = EmptyHint::NoClips {
             hotkey: opts.hotkey.clone(),
         };
-        let stage = cx.new(|_| Stage::new(hint, opts.thumbs_dir.clone(), opts.socket.clone()));
-        let stage_events = cx.subscribe(&stage, |this, _, ev: &StageEvent, cx| match ev {
-            StageEvent::Created { path, source } => this.on_created(path, source, cx),
+        let stage = cx.new(|_| {
+            Stage::new(
+                hint,
+                opts.thumbs_dir.clone(),
+                opts.socket.clone(),
+                opts.cloud.clone(),
+            )
+        });
+        let stage_events = cx.subscribe_in(&stage, window, |this, _, ev: &StageEvent, window, cx| {
+            match ev {
+                StageEvent::Created { path, source } => this.on_created(path, source, cx),
+                StageEvent::OpenCloud => this.open_settings(Category::Cloud, window, cx),
+            }
         });
         let (thumbs, thumb_rx) = async_channel::unbounded::<Clip>();
         let focus = cx.focus_handle();
@@ -140,11 +170,18 @@ impl RevryApp {
             dir_stamp: None,
             toggles: 0,
             thumbs,
+            screen: Screen::Main,
+            setup: None,
+            info: None,
+            _setup_events: None,
             _tasks: tasks,
             _stage_events: stage_events,
             opts,
         };
         app.rescan(cx);
+        if app.opts.first_launch {
+            app.open_wizard(window, cx);
+        }
         if let Some(path) = app.opts.open.clone() {
             if let Some(bench) = app.opts.bench {
                 app.stage.update(cx, |stage, _| stage.start_bench(bench));
@@ -170,6 +207,158 @@ impl RevryApp {
         self.prefs.sidebar_collapsed
     }
 
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// The wizard or the settings page, while one exists.
+    pub fn setup(&self) -> Option<&Entity<Setup>> {
+        self.setup.as_ref()
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.opts.config
+    }
+
+    fn setup_options(&self) -> SetupOptions {
+        SetupOptions {
+            config_path: self.opts.config_path.clone(),
+            cloud: self.opts.cloud.clone(),
+            daemon_program: self.opts.daemon_program.clone(),
+            session: self.opts.session,
+            background: self.opts.background,
+        }
+    }
+
+    fn new_setup(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        let opts = self.setup_options();
+        let config = self.opts.config.clone();
+        let look = (self.prefs.theme, self.prefs.preset);
+        let info = self.info.clone();
+        let running = matches!(self.daemon, DaemonState::Running(_));
+        let setup = cx.new(|cx| Setup::new(mode, config, look, opts, info, running, cx));
+        self._setup_events = Some(cx.subscribe_in(
+            &setup,
+            window,
+            |this, _, ev: &SetupEvent, window, cx| this.on_setup(ev.clone(), window, cx),
+        ));
+        self.setup = Some(setup);
+    }
+
+    /// Show the first-launch wizard with the current config.
+    pub fn open_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_setup(Mode::Wizard(Step::Capture), window, cx);
+        self.screen = Screen::Wizard;
+        self.focus_setup(window, cx);
+        cx.notify();
+    }
+
+    /// Show the settings page at `category`.
+    pub fn open_settings(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Wizard {
+            return;
+        }
+        let reuse = self
+            .setup
+            .as_ref()
+            .is_some_and(|s| matches!(s.read(cx).mode(), Mode::Settings(_)));
+        if !reuse {
+            self.new_setup(Mode::Settings(category), window, cx);
+        } else if let Some(setup) = &self.setup {
+            setup.update(cx, |s, cx| s.set_mode(Mode::Settings(category), cx));
+        }
+        if category == Category::Cloud
+            && let Some(setup) = &self.setup
+        {
+            let panel = setup.read(cx).cloud().clone();
+            panel.update(cx, |p, cx| p.refresh(cx));
+        }
+        self.screen = Screen::Settings;
+        self.focus_setup(window, cx);
+        cx.notify();
+    }
+
+    fn focus_setup(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(setup) = &self.setup {
+            let handle = gpui_kit::Focusable::focus_handle(setup.read(cx), cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    fn close_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.screen = Screen::Main;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn on_setup(&mut self, ev: SetupEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            SetupEvent::Saved { config, finish } => {
+                self.apply_config(config, finish, cx);
+                if finish {
+                    self.setup = None;
+                    self._setup_events = None;
+                    self.close_setup(window, cx);
+                }
+            }
+            SetupEvent::Close => self.close_setup(window, cx),
+            SetupEvent::Look(theme, preset) => self.set_look(theme, preset, window, cx),
+            SetupEvent::RunWizard => self.open_wizard(window, cx),
+        }
+    }
+
+    /// Use a config that Settings or the wizard wrote. The daemon reads
+    /// `config.toml` only at start, so a running daemon restarts. The
+    /// wizard also starts a daemon that does not run yet.
+    fn apply_config(&mut self, config: Config, finish: bool, cx: &mut Context<Self>) {
+        self.opts.save_dir = config.resolved_save_dir();
+        self.opts.hotkey = config.hotkey.save_clip.clone();
+        self.opts.config = config;
+        self.opts.config_error = None;
+        self.rescan(cx);
+        match &self.daemon {
+            DaemonState::Running(_) => {
+                self.start_at = Some(Instant::now());
+                self.info = None;
+                let socket = self.opts.socket.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Err(e) = daemon::request(&socket, &Request::Restart) {
+                            log::warn!("daemon restart: {e}");
+                        }
+                    })
+                    .detach();
+            }
+            _ if finish && self.opts.background => {
+                self.run_footer_action(FooterAction::StartDaemon, cx)
+            }
+            _ => {}
+        }
+    }
+
+    /// Ask the daemon for its facts (GPU profile, bound key).
+    fn fetch_info(&mut self, cx: &mut Context<Self>) {
+        let socket = self.opts.socket.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = cx
+                .background_executor()
+                .spawn(async move { daemon::request(&socket, &Request::Info) })
+                .await;
+            if let Ok(Response::Info(info)) = reply {
+                let _ = this.update(cx, |this, cx| this.set_info(Some(info), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Set the daemon facts (the poller and tests call it).
+    pub fn set_info(&mut self, info: Option<DaemonInfo>, cx: &mut Context<Self>) {
+        self.info = info.clone();
+        if let Some(setup) = &self.setup {
+            setup.update(cx, |s, cx| s.set_info(info, cx));
+        }
+    }
+
     /// Set the daemon state (the poller and tests call it).
     pub fn on_daemon(&mut self, state: DaemonState, cx: &mut Context<Self>) {
         let state = match (state, self.start_at) {
@@ -192,8 +381,15 @@ impl RevryApp {
         };
         if self.daemon != state {
             let running = matches!(state, DaemonState::Running(_));
+            let was_running = matches!(self.daemon, DaemonState::Running(_));
             self.stage
                 .update(cx, |stage, cx| stage.set_daemon_running(running, cx));
+            if let Some(setup) = &self.setup {
+                setup.update(cx, |s, cx| s.set_daemon_running(running, cx));
+            }
+            if running && !was_running && self.opts.background {
+                self.fetch_info(cx);
+            }
             self.daemon = state;
             cx.notify();
         }
@@ -343,6 +539,10 @@ impl RevryApp {
         self.save_prefs();
         cx.notify();
         self.stage.update(cx, |_, cx| cx.notify());
+        let look = (self.prefs.theme, self.prefs.preset);
+        if let Some(setup) = &self.setup {
+            setup.update(cx, |s, cx| s.set_look(look, cx));
+        }
     }
 
     fn save_prefs(&self) {
@@ -354,7 +554,7 @@ impl RevryApp {
     }
 
     fn mute(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.stage.update(cx, |s, cx| s.toggle_mute(ix, cx));
+        self.on_stage(cx, |s, cx| s.toggle_mute(ix, cx));
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -401,9 +601,6 @@ impl RevryApp {
     }
 
     fn render_header(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.prefs.theme;
-        let preset = self.prefs.preset;
-        let focus = self.focus.clone();
         h_flex()
             .id("sidebar-header")
             .flex_shrink_0()
@@ -422,41 +619,13 @@ impl RevryApp {
                     .child("Revry"),
             )
             .child(
-                Button::new("appearance")
+                Button::new("open-settings")
                     .ghost()
-                    .icon(IconName::Palette)
-                    .tooltip("Appearance")
-                    .dropdown_menu(move |menu, _, _| {
-                        menu.action_context(focus.clone())
-                            .label("Theme")
-                            .menu_with_check(
-                                ThemeName::OledPitch.label(),
-                                theme == ThemeName::OledPitch,
-                                Box::new(ThemeOledPitch),
-                            )
-                            .menu_with_check(
-                                ThemeName::StudioCharcoal.label(),
-                                theme == ThemeName::StudioCharcoal,
-                                Box::new(ThemeStudioCharcoal),
-                            )
-                            .menu_with_check(
-                                ThemeName::DaylightPaper.label(),
-                                theme == ThemeName::DaylightPaper,
-                                Box::new(ThemeDaylightPaper),
-                            )
-                            .separator()
-                            .label("Type")
-                            .menu_with_check(
-                                TypePreset::A.label(),
-                                preset == TypePreset::A,
-                                Box::new(TypePresetA),
-                            )
-                            .menu_with_check(
-                                TypePreset::B.label(),
-                                preset == TypePreset::B,
-                                Box::new(TypePresetB),
-                            )
-                    }),
+                    .icon(IconName::Settings)
+                    .tooltip("Settings (Ctrl+,)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(Category::Recording, window, cx)
+                    })),
             )
             .child(
                 Button::new("sidebar-toggle")
@@ -741,13 +910,27 @@ impl RevryApp {
                         .child(brand_mark()),
                 )
                 .child(
-                    v_flex().flex_1().items_center().pt(space::SM).child(
-                        Button::new("sidebar-toggle")
-                            .ghost()
-                            .icon(IconName::PanelLeftOpen)
-                            .tooltip("Expand sidebar (Ctrl+B)")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    ),
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .pt(space::SM)
+                        .gap(space::XS)
+                        .child(
+                            Button::new("sidebar-toggle")
+                                .ghost()
+                                .icon(IconName::PanelLeftOpen)
+                                .tooltip("Expand sidebar (Ctrl+B)")
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                        )
+                        .child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .tooltip("Settings (Ctrl+,)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(Category::Recording, window, cx)
+                                })),
+                        ),
                 )
                 .child(self.render_footer(look, true, cx))
                 .test_support()
@@ -795,7 +978,7 @@ impl RevryApp {
 }
 
 /// The app icon in the header.
-fn brand_mark() -> impl IntoElement {
+pub(super) fn brand_mark() -> impl IntoElement {
     img(std::sync::Arc::new(gpui_kit::Image::from_bytes(
         gpui_kit::ImageFormat::Png,
         include_bytes!("../../../../assets/icons/hicolor/64x64.png").to_vec(),
@@ -842,82 +1025,36 @@ fn thumb_box(thumb: Option<Result<PathBuf, String>>, look: &Look) -> impl IntoEl
     }
 }
 
-impl Render for RevryApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = *Look::global(cx);
+impl RevryApp {
+    /// Run `f` on the stage only while the library screen shows, so keys
+    /// do not change a clip that is hidden behind Settings.
+    fn on_stage(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Stage, &mut Context<Stage>)) {
+        if self.screen == Screen::Main {
+            self.stage.update(cx, f);
+        }
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.screen {
+            Screen::Main => self.stage.update(cx, |s, cx| s.dismiss(cx)),
+            Screen::Settings => {
+                let recording = self
+                    .setup
+                    .as_ref()
+                    .is_some_and(|s| s.read(cx).is_recording_key());
+                if !recording {
+                    self.close_setup(window, cx);
+                }
+            }
+            Screen::Wizard => {}
+        }
+    }
+
+    fn render_main(&mut self, look: &Look, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
-            .id("revry-app")
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
             .size_full()
             .items_start()
-            .bg(look.c(|p| p.canvas))
-            .text_color(look.c(|p| p.text))
-            .font_family(look.ui_font())
-            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
-                this.stage.update(cx, |s, cx| s.toggle_play(cx));
-            }))
-            .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
-                this.stage
-                    .update(cx, |s, cx| s.seek_by(true, SEEK_STEP, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
-                this.stage
-                    .update(cx, |s, cx| s.seek_by(false, SEEK_STEP, cx));
-            }))
-            .on_action(cx.listener(|this, _: &SetIn, _, cx| {
-                this.stage.update(cx, |s, cx| s.mark_in(cx));
-            }))
-            .on_action(cx.listener(|this, _: &SetOut, _, cx| {
-                this.stage.update(cx, |s, cx| s.mark_out(cx));
-            }))
-            .on_action(cx.listener(|this, _: &SaveClip, _, cx| {
-                this.stage.update(cx, |s, cx| s.save(cx));
-            }))
-            .on_action(cx.listener(|this, _: &OpenShrink, _, cx| {
-                this.stage.update(cx, |s, cx| s.open_shrink(cx));
-            }))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                this.stage.update(cx, |s, cx| s.dismiss(cx));
-            }))
-            .on_action(cx.listener(|this, _: &ToggleFormat, _, cx| {
-                this.stage.update(cx, |s, cx| s.toggle_format(cx));
-            }))
-            .on_action(cx.listener(|this, _: &ShowTrimTab, _, cx| {
-                this.stage.update(cx, |s, cx| s.set_tab(DeckTab::Trim, cx));
-            }))
-            .on_action(cx.listener(|this, _: &ShowAudioTab, _, cx| {
-                this.stage.update(cx, |s, cx| s.set_tab(DeckTab::Audio, cx));
-            }))
-            .on_action(cx.listener(|this, _: &MuteTrack1, _, cx| this.mute(0, cx)))
-            .on_action(cx.listener(|this, _: &MuteTrack2, _, cx| this.mute(1, cx)))
-            .on_action(cx.listener(|this, _: &MuteTrack3, _, cx| this.mute(2, cx)))
-            .on_action(cx.listener(|this, _: &MuteTrack4, _, cx| this.mute(3, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.select_offset(-1, cx)))
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_offset(1, cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &ThemeOledPitch, w, cx| {
-                this.set_look(Some(ThemeName::OledPitch), None, w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ThemeStudioCharcoal, w, cx| {
-                this.set_look(Some(ThemeName::StudioCharcoal), None, w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ThemeDaylightPaper, w, cx| {
-                this.set_look(Some(ThemeName::DaylightPaper), None, w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &TypePresetA, w, cx| {
-                this.set_look(None, Some(TypePreset::A), w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &TypePresetB, w, cx| {
-                this.set_look(None, Some(TypePreset::B), w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &StartDaemon, _, cx| {
-                this.run_footer_action(FooterAction::StartDaemon, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ResumeDaemon, _, cx| {
-                this.run_footer_action(FooterAction::Resume, cx)
-            }))
-            .child(self.render_sidebar(&look, window, cx))
+            .child(self.render_sidebar(look, window, cx))
             .child(div().flex_1().h_full().min_w_0().child(self.stage.clone()))
             .when_some(self.opts.config_error.clone(), |el, err| {
                 el.child(
@@ -940,6 +1077,106 @@ impl Render for RevryApp {
                         )),
                 )
             })
+            .into_any_element()
+    }
+}
+
+impl Render for RevryApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = *Look::global(cx);
+        let body = match (&self.screen, &self.setup) {
+            (Screen::Wizard | Screen::Settings, Some(setup)) => {
+                reveal(div().size_full().child(setup.clone()), ("setup-screen", self.screen as usize), cx)
+            }
+            _ => self.render_main(&look, window, cx),
+        };
+        div()
+            .id("revry-app")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(look.c(|p| p.canvas))
+            .text_color(look.c(|p| p.text))
+            .font_family(look.ui_font())
+            .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
+                this.on_stage(cx, |s, cx| s.toggle_play(cx));
+            }))
+            .on_action(cx.listener(|this, _: &SeekBack, _, cx| {
+                this.on_stage(cx, |s, cx| s.seek_by(true, SEEK_STEP, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SeekForward, _, cx| {
+                this.on_stage(cx, |s, cx| s.seek_by(false, SEEK_STEP, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SetIn, _, cx| {
+                this.on_stage(cx, |s, cx| s.mark_in(cx));
+            }))
+            .on_action(cx.listener(|this, _: &SetOut, _, cx| {
+                this.on_stage(cx, |s, cx| s.mark_out(cx));
+            }))
+            .on_action(cx.listener(|this, _: &SaveClip, _, cx| match (this.screen, &this.setup) {
+                (Screen::Settings, Some(setup)) => setup.update(cx, |s, cx| s.save(false, cx)),
+                _ => this.on_stage(cx, |s, cx| s.save(cx)),
+            }))
+            .on_action(cx.listener(|this, _: &OpenShrink, _, cx| {
+                this.on_stage(cx, |s, cx| s.open_shrink(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenUpload, _, cx| {
+                this.on_stage(cx, |s, cx| s.open_upload(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings(Category::Recording, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFormat, _, cx| {
+                this.on_stage(cx, |s, cx| s.toggle_format(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ShowTrimTab, _, cx| {
+                this.on_stage(cx, |s, cx| s.set_tab(DeckTab::Trim, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ShowAudioTab, _, cx| {
+                this.on_stage(cx, |s, cx| s.set_tab(DeckTab::Audio, cx));
+            }))
+            .on_action(cx.listener(|this, _: &MuteTrack1, _, cx| this.mute(0, cx)))
+            .on_action(cx.listener(|this, _: &MuteTrack2, _, cx| this.mute(1, cx)))
+            .on_action(cx.listener(|this, _: &MuteTrack3, _, cx| this.mute(2, cx)))
+            .on_action(cx.listener(|this, _: &MuteTrack4, _, cx| this.mute(3, cx)))
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| {
+                if this.screen == Screen::Main {
+                    this.select_offset(-1, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
+                if this.screen == Screen::Main {
+                    this.select_offset(1, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if this.screen == Screen::Main {
+                    this.toggle_sidebar(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ThemeOledPitch, w, cx| {
+                this.set_look(Some(ThemeName::OledPitch), None, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ThemeStudioCharcoal, w, cx| {
+                this.set_look(Some(ThemeName::StudioCharcoal), None, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ThemeDaylightPaper, w, cx| {
+                this.set_look(Some(ThemeName::DaylightPaper), None, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TypePresetA, w, cx| {
+                this.set_look(None, Some(TypePreset::A), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TypePresetB, w, cx| {
+                this.set_look(None, Some(TypePreset::B), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &StartDaemon, _, cx| {
+                this.run_footer_action(FooterAction::StartDaemon, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ResumeDaemon, _, cx| {
+                this.run_footer_action(FooterAction::Resume, cx)
+            }))
+            .child(body)
     }
 }
 

@@ -8,6 +8,7 @@
 
 mod deck;
 mod jobs;
+mod upload;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -31,9 +32,11 @@ use gpui_kit::{
 };
 
 pub use deck::DeckTab;
+pub use upload::UploadRemotes;
 use jobs::{Job, Snack};
 
 use super::widgets::{key_hint, keycap, message};
+use crate::cloud::CloudPaths;
 use crate::edit::{self, Format, Handle, MAX_GAIN, SaveBlock, SaveFacts, TrackMix, Trim};
 use crate::library::{Clip, format_timecode};
 use crate::media::{self, ClipFacts, Decoder, DecoderEvent, VideoFrame, VideoInfo};
@@ -83,6 +86,8 @@ pub struct StageClip {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageEvent {
     Created { path: PathBuf, source: PathBuf },
+    /// "Connect a provider" in the Upload popover: open Settings, Cloud.
+    OpenCloud,
 }
 
 struct Bench {
@@ -196,6 +201,9 @@ pub struct Stage {
     shrink_error: Option<String>,
     snack: Option<Snack>,
     snack_id: u64,
+    cloud: CloudPaths,
+    upload_open: bool,
+    remotes: UploadRemotes,
     /// Counters that key the reveal animations: each new editor, tab
     /// change and job replays its fade.
     editor_seq: u64,
@@ -208,8 +216,8 @@ impl EventEmitter<StageEvent> for Stage {}
 
 impl Stage {
     /// `cache_dir` holds the strip frames; `socket` is the daemon socket
-    /// for Shrink.
-    pub fn new(hint: EmptyHint, cache_dir: PathBuf, socket: PathBuf) -> Self {
+    /// for Shrink; `cloud` finds rclone for Upload.
+    pub fn new(hint: EmptyHint, cache_dir: PathBuf, socket: PathBuf, cloud: CloudPaths) -> Self {
         Self {
             clip: None,
             hint,
@@ -244,6 +252,9 @@ impl Stage {
             shrink_error: None,
             snack: None,
             snack_id: 0,
+            cloud,
+            upload_open: false,
+            remotes: UploadRemotes::Loading,
             editor_seq: 0,
             tab_seq: 0,
             job_seq: 0,
@@ -468,6 +479,7 @@ impl Stage {
         self.editor = None;
         self.phase = Phase::Empty;
         self.shrink_open = false;
+        self.upload_open = false;
         cx.notify();
     }
 
@@ -646,7 +658,7 @@ impl Stage {
         } else if !self.daemon_running {
             Some("The daemon runs Shrink. Start it in the sidebar.")
         } else if self.job.is_some() {
-            Some("Wait until the current save or shrink ends.")
+            Some("Wait until the current save, shrink or upload ends.")
         } else {
             None
         }
@@ -655,6 +667,7 @@ impl Stage {
     pub fn open_shrink(&mut self, cx: &mut Context<Self>) {
         if self.shrink_block().is_none() {
             self.shrink_open = true;
+            self.upload_open = false;
             self.shrink_error = None;
             cx.notify();
         }
@@ -667,6 +680,8 @@ impl Stage {
             job.cancel();
         } else if self.shrink_open {
             self.shrink_open = false;
+        } else if self.upload_open {
+            self.upload_open = false;
         } else {
             self.snack = None;
         }
@@ -1083,7 +1098,7 @@ impl Stage {
 
 /// Fade `el` in with the Reveal role. A new `id` replays the fade. With
 /// reduced motion the fade stays (it does not move content).
-fn reveal<E>(el: E, id: impl Into<ElementId>, cx: &App) -> AnyElement
+pub(crate) fn reveal<E>(el: E, id: impl Into<ElementId>, cx: &App) -> AnyElement
 where
     E: IntoElement + Styled + 'static,
 {
