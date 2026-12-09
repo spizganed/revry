@@ -35,7 +35,9 @@ fn id_choice(values: &[u32]) -> Value {
 /// modifier property is mandatory and its choice is not fixated by
 /// PipeWire (`DONT_FIXATE`), so the producer selects the modifier that it
 /// can allocate. Without `modifiers`, it is an SHM object for all `formats`.
-pub fn enum_format(formats: &[VideoFormat], modifiers: Option<&[u64]>) -> Object {
+/// `fps` is the maximum frame rate.
+pub fn enum_format(formats: &[VideoFormat], modifiers: Option<&[u64]>, fps: u32) -> Object {
+    let fps = fps.max(1);
     let raw: Vec<u32> = formats.iter().map(|f| f.as_raw()).collect();
     let format_value = match modifiers {
         Some(_) => Value::Id(Id(raw[0])),
@@ -71,17 +73,32 @@ pub fn enum_format(formats: &[VideoFormat], modifiers: Option<&[u64]>) -> Object
                 },
             ))),
         ),
+        // `framerate` 0/1 asks for a variable rate: the producer sends a
+        // frame when the screen changes. `maxFramerate` caps that rate, so
+        // the compositor does not send frames faster than `fps` (OBS and
+        // gpu-screen-recorder do the same).
         Property::new(
             FormatProperties::VideoFramerate.as_raw(),
             Value::Choice(ChoiceValue::Fraction(Choice(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Range {
-                    default: Fraction { num: 60, denom: 1 },
+                    default: Fraction { num: 0, denom: 1 },
                     min: Fraction { num: 0, denom: 1 },
                     max: Fraction {
                         num: 1000,
                         denom: 1,
                     },
+                },
+            ))),
+        ),
+        Property::new(
+            FormatProperties::VideoMaxFramerate.as_raw(),
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: Fraction { num: fps, denom: 1 },
+                    min: Fraction { num: 0, denom: 1 },
+                    max: Fraction { num: fps, denom: 1 },
                 },
             ))),
         ),
@@ -159,16 +176,17 @@ pub fn serialize(obj: Object) -> Vec<u8> {
 
 /// All EnumFormat params, best first: one DMA-BUF object for each format
 /// that has modifiers in `dmabuf`, then one SHM object for all formats.
-/// An empty `dmabuf` gives the SHM object only.
-pub fn enum_formats(dmabuf: &DmaBufFormats) -> Vec<Vec<u8>> {
+/// An empty `dmabuf` gives the SHM object only. `fps` is the maximum
+/// frame rate.
+pub fn enum_formats(dmabuf: &DmaBufFormats, fps: u32) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for (format, fourcc) in OFFERED_FORMATS.iter().zip(OFFERED_FOURCCS) {
         let mods = dmabuf.modifiers(fourcc);
         if !mods.is_empty() {
-            out.push(serialize(enum_format(&[*format], Some(mods))));
+            out.push(serialize(enum_format(&[*format], Some(mods), fps)));
         }
     }
-    out.push(serialize(enum_format(&OFFERED_FORMATS, None)));
+    out.push(serialize(enum_format(&OFFERED_FORMATS, None, fps)));
     out
 }
 
@@ -194,7 +212,11 @@ mod tests {
 
     #[test]
     fn dmabuf_format_has_mandatory_modifier() {
-        let o = roundtrip(&serialize(enum_format(&[VideoFormat::BGRx], Some(&[0, 5]))));
+        let o = roundtrip(&serialize(enum_format(
+            &[VideoFormat::BGRx],
+            Some(&[0, 5]),
+            60,
+        )));
         let m = modifier_prop(&o).expect("modifier property");
         assert!(m.flags.contains(PropertyFlags::MANDATORY));
         assert!(m.flags.contains(PropertyFlags::DONT_FIXATE));
@@ -208,14 +230,14 @@ mod tests {
 
     #[test]
     fn shm_format_has_no_modifier() {
-        let o = roundtrip(&serialize(enum_format(&OFFERED_FORMATS, None)));
+        let o = roundtrip(&serialize(enum_format(&OFFERED_FORMATS, None, 60)));
         assert!(modifier_prop(&o).is_none());
         assert_eq!(o.id, ParamType::EnumFormat.as_raw());
     }
 
     #[test]
     fn enum_formats_puts_dmabuf_first_and_shm_last() {
-        let only_shm = enum_formats(&DmaBufFormats::default());
+        let only_shm = enum_formats(&DmaBufFormats::default(), 60);
         assert_eq!(only_shm.len(), 1);
         assert!(modifier_prop(&roundtrip(&only_shm[0])).is_none());
 
@@ -228,7 +250,7 @@ mod tests {
                 Vec::new()
             }
         });
-        let all = enum_formats(&dmabuf);
+        let all = enum_formats(&dmabuf, 60);
         assert_eq!(all.len(), 3);
         assert!(modifier_prop(&roundtrip(&all[0])).is_some());
         assert!(modifier_prop(&roundtrip(&all[1])).is_some());
@@ -236,7 +258,27 @@ mod tests {
 
         // An import failure of modifier 1 leaves one DMA-BUF format.
         dmabuf.remove(1);
-        assert_eq!(enum_formats(&dmabuf).len(), 2);
+        assert_eq!(enum_formats(&dmabuf, 60).len(), 2);
+    }
+
+    #[test]
+    fn max_framerate_is_capped_at_fps() {
+        let o = roundtrip(&serialize(enum_format(&OFFERED_FORMATS, None, 60)));
+        let max = o
+            .properties
+            .iter()
+            .find(|p| p.key == FormatProperties::VideoMaxFramerate.as_raw())
+            .expect("maxFramerate property");
+        match &max.value {
+            Value::Choice(ChoiceValue::Fraction(Choice(
+                _,
+                ChoiceEnum::Range { default, max, .. },
+            ))) => {
+                assert_eq!((default.num, default.denom), (60, 1));
+                assert_eq!((max.num, max.denom), (60, 1));
+            }
+            other => panic!("not a range: {other:?}"),
+        }
     }
 
     #[test]

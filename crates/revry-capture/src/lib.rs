@@ -20,6 +20,7 @@ pub mod backend;
 pub mod diagnostics;
 pub mod formats;
 pub mod frame;
+pub mod pacer;
 #[cfg(target_os = "linux")]
 pub mod pw_params;
 #[cfg(target_os = "linux")]
@@ -32,6 +33,7 @@ pub mod x11;
 pub use diagnostics::{BackendKind, Diagnostics};
 pub use formats::DmaBufFormats;
 pub use frame::{BufferHold, CapturedFrame, FrameData};
+pub use pacer::FramePacer;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -88,14 +90,15 @@ impl std::error::Error for CaptureError {}
 /// Capture settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureConfig {
-    /// Frame rate of the X11 backend. The Wayland rate comes from the
-    /// compositor.
-    pub x11_fps: u32,
+    /// Target frame rate. X11 grabs at this rate. The Wayland stream asks
+    /// the compositor for this rate as the maximum (`maxFramerate`) and
+    /// drops the frames above it (see [`FramePacer`]).
+    pub fps: u32,
 }
 
 impl Default for CaptureConfig {
     fn default() -> Self {
-        Self { x11_fps: 60 }
+        Self { fps: 60 }
     }
 }
 
@@ -115,8 +118,8 @@ impl CaptureSource {
         let portal = wayland && wayland::portal_available();
         let x11 = backend::env_set("DISPLAY");
         Ok(match backend::choose_backend(wayland, portal, x11)? {
-            BackendKind::Wayland => Self::Wayland(wayland::WaylandCapture::new()),
-            BackendKind::X11 => Self::X11(x11::X11Capture::new(config.x11_fps, None)),
+            BackendKind::Wayland => Self::Wayland(wayland::WaylandCapture::new(config.fps)),
+            BackendKind::X11 => Self::X11(x11::X11Capture::new(config.fps, None)),
             BackendKind::None => unreachable!("choose_backend never returns None"),
         })
     }

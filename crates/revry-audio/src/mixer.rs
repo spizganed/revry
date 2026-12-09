@@ -111,22 +111,28 @@ impl Mixer {
 
         let mix = &mut self.tracks[t];
         let base = mix.next_block * BLOCK_FRAMES as i64;
-        for (i, frame) in samples.chunks_exact(CHANNELS).enumerate() {
-            let off = first + i as i64 - base;
-            if off < 0 {
-                continue;
-            }
-            if off >= MAX_AHEAD_FRAMES {
-                break;
-            }
-            let idx = off as usize * CHANNELS;
-            if mix.acc.len() < idx + CHANNELS {
-                mix.acc.resize(idx + CHANNELS, 0.0);
-            }
-            for (c, s) in frame.iter().enumerate() {
-                mix.acc[idx + c] += s;
-            }
+        // Frame offsets from `base`: frames before the next block are
+        // late, frames from `MAX_AHEAD_FRAMES` on are too far ahead.
+        let start = (first - base).max(0);
+        let end = (first + frames - base).min(MAX_AHEAD_FRAMES);
+        if end <= start {
+            return;
         }
+        let (lo, hi) = (start as usize * CHANNELS, end as usize * CHANNELS);
+        if mix.acc.len() < hi {
+            mix.acc.resize(hi, 0.0);
+        }
+        let skip = (base + start - first) as usize * CHANNELS;
+        for (d, s) in mix.acc.range_mut(lo..hi).zip(&samples[skip..]) {
+            *d += s;
+        }
+    }
+
+    /// The time when the next block is ready (see [`Mixer::pop_ready`]).
+    pub fn next_ready_ns(&self) -> i64 {
+        let next = self.tracks.iter().map(|m| m.next_block).min().unwrap_or(0);
+        let ready_frame = (next + 1) * BLOCK_FRAMES as i64 + self.latency_frames;
+        self.origin_ns + frames_to_ns(ready_frame)
     }
 
     /// Forget a source. Its next chunk starts again at its own pts.
@@ -156,6 +162,13 @@ impl Mixer {
         }
         out
     }
+}
+
+/// The time of frame `frames`, rounded up, so that `ns_to_frames` of the
+/// result is `frames`.
+fn frames_to_ns(frames: i64) -> i64 {
+    let rate = i128::from(SAMPLE_RATE);
+    ((i128::from(frames) * 1_000_000_000 + rate - 1).div_euclid(rate)) as i64
 }
 
 fn ns_to_frames(ns: i64) -> i64 {
@@ -193,6 +206,36 @@ mod tests {
         assert_eq!(g[0].pts_ns, ORIGIN);
         assert_eq!(g[0].samples.len(), BLOCK_FRAMES * CHANNELS);
         assert!(of(&b, Track::Comms)[0].samples.iter().all(|s| *s == -0.5));
+    }
+
+    #[test]
+    fn next_ready_is_the_first_time_a_block_pops() {
+        let mut m = Mixer::new(&[Track::Game], ORIGIN, 30_000_000);
+        let t = m.next_ready_ns();
+        assert_eq!(t, ORIGIN + BLOCK_NS + 30_000_000);
+        assert!(m.pop_ready(t - 1).is_empty());
+        assert_eq!(m.pop_ready(t).len(), 1);
+        assert_eq!(m.next_ready_ns(), t + BLOCK_NS);
+    }
+
+    #[test]
+    fn late_and_partial_chunks_add_at_their_offset() {
+        let mut m = mixer();
+        m.push(1, Track::Game, ORIGIN, &constant(0.5, BLOCK_FRAMES));
+        let _ = m.pop_ready(ORIGIN + BLOCK_NS);
+        // Half of this chunk is late (block 0 is out); the rest goes to
+        // the start of block 1.
+        m.push(
+            2,
+            Track::Game,
+            ORIGIN + BLOCK_NS / 2,
+            &constant(0.25, BLOCK_FRAMES),
+        );
+        let b = m.pop_ready(ORIGIN + 2 * BLOCK_NS);
+        let g = &of(&b, Track::Game)[0].samples;
+        let half = BLOCK_FRAMES / 2 * CHANNELS;
+        assert!(g[..half].iter().all(|s| *s == 0.25));
+        assert!(g[half..].iter().all(|s| *s == 0.0));
     }
 
     #[test]

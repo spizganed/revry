@@ -4,14 +4,16 @@
 //! - video source: `CaptureSource` (or the synthetic pattern) sends
 //!   frames over a bounded channel. When the channel is full, the source
 //!   drops the frame and counts it, so capture never blocks.
-//! - video encode: converts each frame, opens the encoder on the first
+//! - video encode: paces the frames to the target frame rate (see
+//!   `VideoLoop`), converts each frame, opens the encoder on the first
 //!   frame (and again when the size or the frame kind changes), pushes
 //!   packets to the `ReplayBuffer` (stream 0). A DMA-BUF frame goes to the
 //!   GPU importer. The encoder then takes GPU frames. With no importer,
 //!   the capture offers SHM only.
 //! - audio source: PipeWire (`AudioCapture`) or synthetic sine tones.
 //! - audio encode: mixes the chunks into 20 ms blocks per track and
-//!   pushes Opus packets to the same buffer (streams 1..).
+//!   pushes Opus packets to the same buffer (streams 1..). A track that
+//!   stays silent reuses one silent packet and does not encode.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -24,12 +26,12 @@ use revry_audio::{AudioCapture, AudioChunk, Mixer, RoutingRules, Track};
 use revry_capture::frame::{drm, monotonic_ns};
 use revry_capture::x11::X11Capture;
 use revry_capture::{
-    CaptureConfig, CaptureError, CaptureSource, CapturedFrame, DmaBufFormats, FrameData,
+    CaptureConfig, CaptureError, CaptureSource, CapturedFrame, DmaBufFormats, FrameData, FramePacer,
 };
 use revry_core::GpuProfile;
 use revry_encode::{
-    AudioEncoder, BackendPreference, Encoder, GpuFrame, Importer, ReplayBuffer, Snapshot,
-    StreamParams, VideoFrame, candidates,
+    AudioEncoder, BackendPreference, EncodedPacket, Encoder, GpuFrame, Importer, ReplayBuffer,
+    Snapshot, StreamParams, VideoFrame, candidates,
 };
 
 use crate::convert::{to_dmabuf, to_video_frame};
@@ -152,6 +154,39 @@ pub struct BufferHandle {
     pub buffer: Arc<ReplayBuffer>,
     /// Index 0 is video (empty until the first frame), then audio tracks.
     streams: Arc<Mutex<Vec<Option<StreamParams>>>>,
+    /// The last field, so it drops after `buffer`.
+    _trim: Arc<TrimOnDrop>,
+}
+
+/// Gives the free heap memory back to the system when the last handle of
+/// a buffer drops (see [`trim_heap`]).
+struct TrimOnDrop;
+
+impl Drop for TrimOnDrop {
+    fn drop(&mut self) {
+        trim_heap();
+    }
+}
+
+/// How often the video thread gives free heap memory back to the system.
+const TRIM_PERIOD: Duration = Duration::from_secs(10);
+
+/// Gives the free pages of all malloc arenas back to the system.
+///
+/// The encode threads allocate the packets in their malloc arenas, and the
+/// buffer frees the oldest packets as new ones come. glibc keeps freed
+/// pages resident, and the holes between live packets of other sizes
+/// stay. Thus RSS rises above the live data by a varying amount. After a
+/// restart (a pause and a resume) the kept old buffer and the new buffer
+/// live together for some seconds, and RSS stays at that peak. A trim
+/// after each buffer drop and every `TRIM_PERIOD` keeps RSS at the live
+/// data.
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: malloc_trim only releases free heap pages.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 impl BufferHandle {
@@ -159,6 +194,7 @@ impl BufferHandle {
         Self {
             buffer,
             streams: Arc::new(Mutex::new(streams)),
+            _trim: Arc::new(TrimOnDrop),
         }
     }
 
@@ -239,12 +275,12 @@ impl Pipeline {
         let mut importer = None;
         let fps = match spec.source {
             Source::Capture => {
-                let x11_fps = spec.profile.recommended.fps;
-                let mut cap = CaptureSource::detect(CaptureConfig { x11_fps })?;
+                let fps = spec.profile.recommended.fps;
+                let mut cap = CaptureSource::detect(CaptureConfig { fps })?;
                 if let Some(index) = spec.monitor {
                     if matches!(cap, CaptureSource::X11(_)) {
                         match crate::monitor::x11_region(index) {
-                            Some(r) => cap = CaptureSource::X11(X11Capture::new(x11_fps, Some(r))),
+                            Some(r) => cap = CaptureSource::X11(X11Capture::new(fps, Some(r))),
                             None => log::warn!(
                                 "capture.monitor: monitor {} not found; capture the whole screen",
                                 index + 1
@@ -386,13 +422,6 @@ enum Input<'a> {
 }
 
 impl Input<'_> {
-    fn pts_ns(&self) -> i64 {
-        match self {
-            Self::Cpu(v) => v.pts_ns,
-            Self::Gpu(g) => g.pts_ns,
-        }
-    }
-
     fn size(&self) -> (u32, u32) {
         match self {
             Self::Cpu(v) => (v.width, v.height),
@@ -432,12 +461,13 @@ fn import_action(rejected: bool, streak: u32) -> ImportAction {
     }
 }
 
-/// Imports a DMA-BUF frame. On a failure it counts the drop and, when
+/// Imports a DMA-BUF frame with the time `pts_ns`. On a failure it counts the drop and, when
 /// `import_action` says so, tells the capture to stop offering the
 /// modifier (or all modifiers), so the stream settles on a format that
 /// works.
 fn import_dmabuf(
     frame: &CapturedFrame,
+    pts_ns: i64,
     importer: Option<&mut Importer>,
     flags: &Flags,
     capture: Option<&Mutex<CaptureSource>>,
@@ -449,9 +479,7 @@ fn import_dmabuf(
         FrameData::Shm { .. } => None,
     };
     let result = match (importer, to_dmabuf(frame)) {
-        (Some(i), Some(d)) => i
-            .import(&d, i64::try_from(frame.pts_ns).unwrap_or(i64::MAX))
-            .map_err(|e| (e.msg, Some(e.rejected))),
+        (Some(i), Some(d)) => i.import(&d, pts_ns).map_err(|e| (e.msg, Some(e.rejected))),
         (None, _) => Err(("no importer".to_string(), None)),
         (_, None) => Err(("bad DMA-BUF plane list".to_string(), Some(true))),
     };
@@ -481,24 +509,306 @@ fn import_dmabuf(
     }
 }
 
+/// A repeat waits this many frame periods after the start of its slot, so
+/// a late new frame can still take the slot.
+const REPEAT_GRACE_SLOTS: u64 = 2;
+/// The most slots that one catch-up fills with repeats, in seconds of
+/// frames. After a longer stall (a suspend) the older slots stay empty.
+const MAX_CATCH_UP_SECONDS: u64 = 1;
+
+/// The video encoder and the buffer that takes its packets.
+struct VideoSink<'a> {
+    candidates: &'a [revry_encode::Candidate],
+    fps: u32,
+    encoder: Option<Encoder>,
+    handle: &'a BufferHandle,
+    err_log: RateLog,
+}
+
+/// The result of one encode.
+enum Encoded {
+    Done,
+    /// The encoder cannot take GPU frames. The capture must go to SHM.
+    GpuRejected,
+    /// No encoder opens. The pipeline stops.
+    Fatal,
+}
+
+impl VideoSink<'_> {
+    /// Encodes one frame. Opens the encoder on the first frame, and again
+    /// when the size or the frame kind changes.
+    fn encode(&mut self, input: Input<'_>) -> Encoded {
+        let (width, height) = input.size();
+        if self
+            .encoder
+            .as_ref()
+            .is_some_and(|e| e.is_gpu() != input.is_gpu())
+        {
+            // The capture changed between DMA-BUF and SHM. The streams of
+            // the two encoders do not fit together.
+            log::info!("video: frame kind changed; encoder opens again");
+            self.reset();
+        }
+        if self.encoder.is_none() {
+            let fps = self.fps;
+            let opened = match &input {
+                Input::Cpu(_) => Encoder::open(self.candidates, width, height, fps),
+                Input::Gpu(g) => Encoder::open_gpu(self.candidates, g, fps),
+            };
+            match opened {
+                Ok(e) => {
+                    log::info!(
+                        "video: {} {width}x{height} @ {fps}{}",
+                        e.candidate().encoder,
+                        if e.is_gpu() { " (GPU frames)" } else { "" }
+                    );
+                    lock(&self.handle.streams)[0] = Some(e.stream_params().clone());
+                    self.encoder = Some(e);
+                }
+                Err(e) if input.is_gpu() => {
+                    log::error!("video: GPU frames: {e}; capture uses SHM");
+                    return Encoded::GpuRejected;
+                }
+                Err(e) => {
+                    log::error!("video: {e}");
+                    return Encoded::Fatal;
+                }
+            }
+        }
+        let enc = self.encoder.as_mut().expect("encoder is open");
+        let encoded = match input {
+            Input::Cpu(vf) => enc.encode(&vf),
+            Input::Gpu(g) => enc.encode_gpu(g),
+        };
+        match encoded {
+            Ok(packets) => packets.into_iter().for_each(|p| self.handle.buffer.push(p)),
+            Err(revry_encode::EncodeError::BadFrame(m)) => {
+                // The capture size changed.
+                log::info!("video: {m}; encoder opens again");
+                self.reset();
+            }
+            Err(e) => self
+                .err_log
+                .log(|n| log::warn!("video: encode: {e} (+{n} more)")),
+        }
+        Encoded::Done
+    }
+
+    /// Closes the encoder. Old packets do not fit the stream parameters of
+    /// the next encoder, so the buffer starts again.
+    fn reset(&mut self) {
+        self.handle.buffer.clear();
+        lock(&self.handle.streams)[0] = None;
+        self.encoder = None;
+    }
+}
+
+/// The frame that went to the encoder last. A slot with no new frame
+/// encodes it again.
+enum Held {
+    Gpu(GpuFrame),
+    /// An SHM frame.
+    Cpu(CapturedFrame),
+}
+
+/// The video encode thread state.
+///
+/// The output has a constant frame rate: one frame in each slot of
+/// `FramePacer`. A new frame takes its slot; a frame for a slot that has a
+/// frame is dropped before the import. A slot that gets no new frame (a
+/// static screen: the compositor sends no frames) encodes the last frame
+/// again, `REPEAT_GRACE_SLOTS` periods after the slot starts. Thus the
+/// packet count, the clip duration and the frame rate in the file agree.
+struct VideoLoop<'a> {
+    sink: VideoSink<'a>,
+    importer: Option<Importer>,
+    flags: &'a Flags,
+    capture: Option<&'a Mutex<CaptureSource>>,
+    pacer: FramePacer,
+    held: Option<Held>,
+    /// Slot of the last encoded frame, new or repeated.
+    out_slot: Option<u64>,
+    /// Capture time and arrival time of the last new frame. They map the
+    /// frame clock to `Instant`.
+    clock: Option<(u64, Instant)>,
+    scratch: Vec<u8>,
+    import_streak: u32,
+    err_log: RateLog,
+}
+
+impl VideoLoop<'_> {
+    /// The frame clock now, as the last new frame tells it.
+    fn frame_clock_now(&self) -> Option<u64> {
+        let (pts, at) = self.clock?;
+        Some(pts.saturating_add(at.elapsed().as_nanos() as u64))
+    }
+
+    /// How long to wait for a new frame before the next repeat is due.
+    fn wait(&self) -> Duration {
+        const IDLE: Duration = Duration::from_millis(200);
+        let (Some(out), Some(now), Some(_)) = (self.out_slot, self.frame_clock_now(), &self.held)
+        else {
+            return IDLE;
+        };
+        let due = self.pacer.slot_ns(out + 1) + REPEAT_GRACE_SLOTS * self.pacer.period_ns();
+        Duration::from_nanos(due.saturating_sub(now)).min(IDLE)
+    }
+
+    /// Takes a new frame. Returns `false` when the pipeline must stop.
+    fn on_frame(&mut self, frame: CapturedFrame) -> bool {
+        let Some(slot) = self.pacer.accept(frame.pts_ns) else {
+            return true;
+        };
+        if self.out_slot.is_some_and(|o| slot <= o) {
+            // A repeat took the slot: the frame came too late.
+            return true;
+        }
+        let (pts, arrived) = (frame.pts_ns, Instant::now());
+        let slot_pts = i64::try_from(self.pacer.slot_ns(slot)).unwrap_or(i64::MAX);
+        let held = if matches!(frame.data, FrameData::DmaBuf { .. }) {
+            let gpu = import_dmabuf(
+                &frame,
+                slot_pts,
+                self.importer.as_mut(),
+                self.flags,
+                self.capture,
+                &mut self.err_log,
+                &mut self.import_streak,
+            );
+            // The import is complete: the buffer goes back to the producer.
+            drop(frame);
+            match gpu {
+                Some(g) => Held::Gpu(g),
+                None => return true,
+            }
+        } else {
+            Held::Cpu(frame)
+        };
+        // Slots between the last frame and this one repeat the last frame.
+        if let Some(out) = self.out_slot {
+            let from = (out + 1).max(slot.saturating_sub(self.max_catch_up()));
+            for s in from..slot {
+                if !self.emit(s) {
+                    return false;
+                }
+            }
+        }
+        self.clock = Some((pts, arrived));
+        self.held = Some(held);
+        self.emit(slot)
+    }
+
+    fn max_catch_up(&self) -> u64 {
+        MAX_CATCH_UP_SECONDS * u64::from(self.pacer.fps())
+    }
+
+    /// Encodes the repeats that are due. Returns `false` when the pipeline
+    /// must stop.
+    fn repeat_due(&mut self) -> bool {
+        let (Some(out), Some(now), Some(_)) = (self.out_slot, self.frame_clock_now(), &self.held)
+        else {
+            return true;
+        };
+        let due = now.saturating_sub(REPEAT_GRACE_SLOTS * self.pacer.period_ns());
+        let target = self.pacer.slot_at(due);
+        if target <= out {
+            return true;
+        }
+        let from = (out + 1).max((target + 1).saturating_sub(self.max_catch_up()));
+        (from..=target).all(|s| self.emit(s))
+    }
+
+    /// Encodes the held frame in `slot`. Returns `false` when the pipeline
+    /// must stop.
+    fn emit(&mut self, slot: u64) -> bool {
+        let pts = i64::try_from(self.pacer.slot_ns(slot)).unwrap_or(i64::MAX);
+        let input = match &self.held {
+            None => return true,
+            Some(Held::Gpu(g)) => match g.new_ref(pts) {
+                Ok(g) => Input::Gpu(g),
+                Err(e) => {
+                    self.flags.drops.fetch_add(1, Ordering::Relaxed);
+                    self.err_log
+                        .log(|n| log::warn!("video: frame skipped: {e} (+{n} more)"));
+                    return true;
+                }
+            },
+            Some(Held::Cpu(f)) => match to_video_frame(f, &mut self.scratch) {
+                Ok(mut v) => {
+                    v.pts_ns = pts;
+                    Input::Cpu(v)
+                }
+                Err(e) => {
+                    self.flags.drops.fetch_add(1, Ordering::Relaxed);
+                    self.err_log
+                        .log(|n| log::warn!("video: frame skipped: {e:?} (+{n} more)"));
+                    self.held = None;
+                    return true;
+                }
+            },
+        };
+        self.out_slot = Some(slot);
+        match self.sink.encode(input) {
+            Encoded::Done => true,
+            Encoded::GpuRejected => {
+                // The encoder cannot take the imported frames. The capture
+                // goes back to SHM.
+                self.importer = None;
+                self.held = None;
+                if let Some(c) = self.capture {
+                    lock(c).report_dmabuf_failure(None);
+                }
+                true
+            }
+            Encoded::Fatal => {
+                self.flags.failed.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+}
+
 fn video_loop(
     rx: &FrameRx<CapturedFrame>,
     candidates: &[revry_encode::Candidate],
     fps: u32,
-    mut importer: Option<Importer>,
+    importer: Option<Importer>,
     handle: &BufferHandle,
     flags: &Flags,
     capture: Option<&Mutex<CaptureSource>>,
 ) {
-    let mut encoder: Option<Encoder> = None;
-    let mut scratch = Vec::new();
-    let mut last_pts = i64::MIN;
-    let mut err_log = RateLog::new(Duration::from_secs(5));
-    let mut import_streak = 0u32;
+    let mut vl = VideoLoop {
+        sink: VideoSink {
+            candidates,
+            fps,
+            encoder: None,
+            handle,
+            err_log: RateLog::new(Duration::from_secs(5)),
+        },
+        importer,
+        flags,
+        capture,
+        pacer: FramePacer::new(fps),
+        held: None,
+        out_slot: None,
+        clock: None,
+        scratch: Vec::new(),
+        import_streak: 0,
+        err_log: RateLog::new(Duration::from_secs(5)),
+    };
+    let mut last_trim = Instant::now();
     while !flags.stop.load(Ordering::Relaxed) {
-        let frame = match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(f) => f,
-            Err(RecvTimeoutError::Timeout) => continue,
+        if last_trim.elapsed() >= TRIM_PERIOD {
+            trim_heap();
+            last_trim = Instant::now();
+        }
+        match rx.recv_timeout(vl.wait()) {
+            Ok(f) => {
+                if !vl.on_frame(f) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if !flags.stop.load(Ordering::Relaxed) {
                     let cause = capture
@@ -509,129 +819,95 @@ fn video_loop(
                 }
                 return;
             }
-        };
-        let input = if matches!(frame.data, FrameData::DmaBuf { .. }) {
-            let gpu = import_dmabuf(
-                &frame,
-                importer.as_mut(),
-                flags,
-                capture,
-                &mut err_log,
-                &mut import_streak,
-            );
-            // The import is complete: the buffer goes back to the producer.
-            drop(frame);
-            match gpu {
-                Some(g) => Input::Gpu(g),
-                None => continue,
-            }
-        } else {
-            match to_video_frame(&frame, &mut scratch) {
-                Ok(v) => Input::Cpu(v),
-                Err(e) => {
-                    flags.drops.fetch_add(1, Ordering::Relaxed);
-                    err_log.log(|n| log::warn!("video: frame skipped: {e:?} (+{n} more)"));
-                    continue;
-                }
-            }
-        };
-        if input.pts_ns() <= last_pts {
-            continue;
         }
-        last_pts = input.pts_ns();
-        let (width, height) = input.size();
-        if encoder
-            .as_ref()
-            .is_some_and(|e| e.is_gpu() != input.is_gpu())
+        if !vl.repeat_due() {
+            return;
+        }
+    }
+}
+
+/// Silent blocks in a row before a track reuses its last silent packet.
+/// In this time the Opus encoder state settles on silence (the encoder
+/// looks 6.5 ms ahead), so all later silent packets are the same.
+const SILENCE_SETTLE_BLOCKS: u32 = 5;
+
+/// One audio track and its encoder.
+struct AudioTrack {
+    track: Track,
+    enc: AudioEncoder,
+    /// Silent blocks in a row.
+    silent_run: u32,
+    /// A packet of the settled encoder for a silent block, and its
+    /// `pts` minus the block time (µs). A silent block reuses it with no
+    /// encode: a track with no sound costs almost no CPU.
+    silence: Option<(EncodedPacket, i64)>,
+}
+
+impl AudioTrack {
+    fn encode(&mut self, pts_ns: i64, samples: &[f32]) -> Result<Vec<EncodedPacket>, String> {
+        let block_us = pts_ns / 1000;
+        if !samples.iter().all(|s| *s == 0.0) {
+            self.silent_run = 0;
+            return self.enc.encode(pts_ns, samples).map_err(|e| e.to_string());
+        }
+        self.silent_run = self.silent_run.saturating_add(1);
+        if self.silent_run > SILENCE_SETTLE_BLOCKS
+            && let Some((p, offset)) = &self.silence
         {
-            // The capture changed between DMA-BUF and SHM. The streams of
-            // the two encoders do not fit together.
-            log::info!("video: frame kind changed; encoder opens again");
-            handle.buffer.clear();
-            lock(&handle.streams)[0] = None;
-            encoder = None;
-            last_pts = input.pts_ns();
+            let pts = block_us + offset;
+            return Ok(vec![EncodedPacket {
+                pts,
+                dts: pts + (p.dts - p.pts),
+                ..p.clone()
+            }]);
         }
-        if encoder.is_none() {
-            let opened = match &input {
-                Input::Cpu(_) => Encoder::open(candidates, width, height, fps),
-                Input::Gpu(g) => Encoder::open_gpu(candidates, g, fps),
-            };
-            match opened {
-                Ok(e) => {
-                    log::info!(
-                        "video: {} {width}x{height} @ {fps}{}",
-                        e.candidate().encoder,
-                        if e.is_gpu() { " (GPU frames)" } else { "" }
-                    );
-                    lock(&handle.streams)[0] = Some(e.stream_params().clone());
-                    encoder = Some(e);
-                }
-                Err(e) if input.is_gpu() => {
-                    // The encoder cannot take the imported frames. The
-                    // capture goes back to SHM.
-                    log::error!("video: GPU frames: {e}; capture uses SHM");
-                    importer = None;
-                    if let Some(c) = capture {
-                        lock(c).report_dmabuf_failure(None);
-                    }
-                    last_pts = i64::MIN;
-                    continue;
-                }
-                Err(e) => {
-                    log::error!("video: {e}");
-                    flags.failed.store(true, Ordering::Relaxed);
-                    return;
-                }
-            }
+        let packets = self
+            .enc
+            .encode(pts_ns, samples)
+            .map_err(|e| e.to_string())?;
+        if self.silent_run >= SILENCE_SETTLE_BLOCKS
+            && self.silence.is_none()
+            && let [p] = packets.as_slice()
+        {
+            self.silence = Some((p.clone(), p.pts - block_us));
         }
-        let enc = encoder.as_mut().expect("encoder is open");
-        let encoded = match input {
-            Input::Cpu(vf) => enc.encode(&vf),
-            Input::Gpu(g) => enc.encode_gpu(g),
-        };
-        match encoded {
-            Ok(packets) => packets.into_iter().for_each(|p| handle.buffer.push(p)),
-            Err(revry_encode::EncodeError::BadFrame(m)) => {
-                // The capture size changed. Old packets do not fit the new
-                // stream parameters, so the buffer starts again.
-                log::info!("video: {m}; encoder opens again");
-                handle.buffer.clear();
-                lock(&handle.streams)[0] = None;
-                encoder = None;
-                last_pts = i64::MIN;
-            }
-            Err(e) => err_log.log(|n| log::warn!("video: encode: {e} (+{n} more)")),
-        }
+        Ok(packets)
     }
 }
 
 fn audio_loop(
     rx: &Receiver<AudioChunk>,
     tracks: &[Track],
-    mut encoders: Vec<(Track, AudioEncoder)>,
+    encoders: Vec<(Track, AudioEncoder)>,
     handle: &BufferHandle,
     flags: &Flags,
 ) {
     let mut mixer = Mixer::new(tracks, revry_audio::monotonic_ns(), MIX_LATENCY_NS);
+    let mut outs: Vec<AudioTrack> = encoders
+        .into_iter()
+        .map(|(track, enc)| AudioTrack {
+            track,
+            enc,
+            silent_run: 0,
+            silence: None,
+        })
+        .collect();
     let mut err_log = RateLog::new(Duration::from_secs(5));
     while !flags.stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(c) => mixer.push(c.node_id, c.track, c.pts_ns, &c.samples),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            // Without a source, the tracks stay silent but continuous.
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-        }
+        // Sleep until the next block is ready, then take all chunks that
+        // came. One wake-up for each block, not one for each chunk. The
+        // channel holds more chunks than come in one block time. Without a
+        // source, the tracks stay silent but continuous.
+        let wait = mixer.next_ready_ns() - revry_audio::monotonic_ns();
+        std::thread::sleep(Duration::from_nanos(wait.clamp(0, 200_000_000) as u64));
         while let Ok(c) = rx.try_recv() {
             mixer.push(c.node_id, c.track, c.pts_ns, &c.samples);
         }
         for block in mixer.pop_ready(revry_audio::monotonic_ns()) {
-            let Some((_, enc)) = encoders.iter_mut().find(|(t, _)| *t == block.track) else {
+            let Some(out) = outs.iter_mut().find(|t| t.track == block.track) else {
                 continue;
             };
-            match enc.encode(block.pts_ns, &block.samples) {
+            match out.encode(block.pts_ns, &block.samples) {
                 Ok(packets) => packets.into_iter().for_each(|p| handle.buffer.push(p)),
                 Err(e) => err_log.log(|n| log::warn!("audio: encode: {e} (+{n} more)")),
             }

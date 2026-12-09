@@ -75,6 +75,24 @@ impl GpuFrame {
     pub fn backend(&self) -> Backend {
         self.backend
     }
+
+    /// A new reference to the same hardware surface, with the time
+    /// `pts_ns`. The encoder can take the surface again: a repeated frame
+    /// costs no copy.
+    pub fn new_ref(&self, pts_ns: i64) -> Result<GpuFrame, ImportError> {
+        // SAFETY: `self.frame` owns a valid `AVFrame`. `av_frame_clone`
+        // returns a new frame that refers to the same buffers, or null.
+        let ptr = unsafe { ffi::av_frame_clone(self.frame.as_ptr()) };
+        if ptr.is_null() {
+            return err("av_frame_clone: out of memory");
+        }
+        Ok(GpuFrame {
+            // SAFETY: `ptr` is a new frame that nothing else owns.
+            frame: unsafe { frame::Video::wrap(ptr) },
+            backend: self.backend,
+            pts_ns,
+        })
+    }
 }
 
 impl std::fmt::Debug for GpuFrame {

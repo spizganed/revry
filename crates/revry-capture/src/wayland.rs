@@ -27,6 +27,7 @@ use crate::diagnostics::{
 };
 use crate::formats::{DmaBufFormats, Renegotiation, Step};
 use crate::frame::{BufferHold, CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
+use crate::pacer::FramePacer;
 use crate::pw_params;
 use crate::token;
 use crate::{CaptureError, ErrorSlot, report_error};
@@ -52,7 +53,9 @@ impl From<pw::Error> for CaptureError {
 ///
 /// The first call also registers the process as the host app
 /// `dev.revry.Revry`. Without it the portal dialog says "unidentifiable
-/// application". An old portal or a repeated register only gives a debug log.
+/// application", and GlobalShortcuts refuses the request. The portal accepts
+/// the register only when `dev.revry.Revry.desktop` is installed and its
+/// `Exec` program is on `PATH`.
 pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -65,7 +68,10 @@ pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError
             .inspect(|rt| {
                 let id = ashpd::AppID::try_from("dev.revry.Revry").expect("valid app ID");
                 if let Err(e) = rt.block_on(ashpd::register_host_app(id)) {
-                    log::debug!("portal host app register: {e}");
+                    log::warn!(
+                        "portal: cannot register the app ID dev.revry.Revry ({e}). \
+                         Install dev.revry.Revry.desktop with its Exec program on PATH"
+                    );
                 }
             })
     })
@@ -167,6 +173,8 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
 
 /// Wayland capture backend.
 pub struct WaylandCapture {
+    /// Maximum frame rate. Faster frames are dropped before a copy.
+    fps: u32,
     diagnostics: Arc<Mutex<Diagnostics>>,
     dmabuf: DmaBufFormats,
     error: ErrorSlot,
@@ -176,12 +184,14 @@ pub struct WaylandCapture {
 }
 
 impl WaylandCapture {
-    pub fn new() -> Self {
+    /// A capture of at most `fps` frames per second.
+    pub fn new(fps: u32) -> Self {
         let diag = Diagnostics {
             backend: BackendKind::Wayland,
             ..Default::default()
         };
         Self {
+            fps: fps.max(1),
             diagnostics: Arc::new(Mutex::new(diag)),
             dmabuf: DmaBufFormats::default(),
             error: ErrorSlot::default(),
@@ -238,10 +248,11 @@ impl WaylandCapture {
         let dmabuf = self.dmabuf.clone();
         let error = self.error.clone();
         let token_path = self.token_path.clone();
+        let fps = self.fps;
         let thread = std::thread::Builder::new()
             .name("revry-capture-wayland".into())
             .spawn(move || {
-                capture_thread(token_path, frames, diag, dmabuf, error, ready_tx);
+                capture_thread(token_path, fps, frames, diag, dmabuf, error, ready_tx);
             })
             .map_err(CaptureError::Io)?;
         match ready_rx.recv() {
@@ -273,7 +284,7 @@ impl WaylandCapture {
 
 impl Default for WaylandCapture {
     fn default() -> Self {
-        Self::new()
+        Self::new(60)
     }
 }
 
@@ -281,6 +292,7 @@ type Ready = mpsc::Sender<Result<pw::channel::Sender<Cmd>, CaptureError>>;
 
 fn capture_thread(
     token_path: Option<PathBuf>,
+    fps: u32,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     dmabuf: DmaBufFormats,
@@ -307,7 +319,7 @@ fn capture_thread(
         node_id,
         fd,
     } = portal;
-    if let Err(e) = run_stream(fd, node_id, frames, diag, dmabuf, &ready) {
+    if let Err(e) = run_stream(fd, node_id, fps, frames, diag, dmabuf, &ready) {
         // Before connect, `start` waits for the error. After connect, the
         // receiver is gone: store the error for the owner.
         if let Err(mpsc::SendError(Err(e))) = ready.send(Err(e)) {
@@ -333,6 +345,9 @@ struct StreamState {
     live: LiveBuffers,
     reneg: Rc<RefCell<Renegotiation>>,
     next_id: u64,
+    /// Drops the frames above the maximum frame rate, before the copy or
+    /// the buffer hold. The consumer paces again with the same rule.
+    pacer: FramePacer,
     /// The error that ends the stream. `run_stream` returns it.
     failure: ErrorSlot,
     frames: Sender<CapturedFrame>,
@@ -351,6 +366,7 @@ fn pods(bytes: &[Vec<u8>]) -> Vec<&Pod> {
 fn run_stream(
     fd: OwnedFd,
     node_id: u32,
+    fps: u32,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     dmabuf: DmaBufFormats,
@@ -381,6 +397,7 @@ fn run_stream(
         live: live.clone(),
         reneg: reneg.clone(),
         next_id: 1,
+        pacer: FramePacer::new(fps),
         failure: failure.clone(),
         frames,
         diag: diag.clone(),
@@ -429,7 +446,7 @@ fn run_stream(
                 (
                     step,
                     r.offer().is_empty(),
-                    pw_params::enum_formats(r.offer()),
+                    pw_params::enum_formats(r.offer(), fps),
                 )
             };
             match step {
@@ -466,7 +483,7 @@ fn run_stream(
         }
     });
 
-    let bytes = pw_params::enum_formats(&dmabuf);
+    let bytes = pw_params::enum_formats(&dmabuf, fps);
     stream.connect(
         spa::utils::Direction::Input,
         Some(node_id),
@@ -525,6 +542,18 @@ fn on_param_changed(
         );
         log::info!("negotiated: {}", d.summary());
     }
+    // The compositor sends frames at most at `maxFramerate`. 0/1: the
+    // producer does not support the property and sends at its own rate.
+    let max = st.info.max_framerate();
+    let rate = st.info.framerate();
+    log::info!(
+        "negotiated frame rate: {}/{} (max {}/{}), Revry asks for {} fps",
+        rate.num,
+        rate.denom,
+        max.num,
+        max.denom,
+        st.pacer.fps()
+    );
     let bytes = [
         pw_params::serialize(pw_params::buffers_param(has_modifier)),
         pw_params::serialize(pw_params::meta_header_param()),
@@ -635,6 +664,10 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
         monotonic_ns()
     };
     if datas.is_empty() {
+        return;
+    }
+    // A frame above the target rate goes back to the producer at once.
+    if st.pacer.accept(pts_ns).is_none() {
         return;
     }
 

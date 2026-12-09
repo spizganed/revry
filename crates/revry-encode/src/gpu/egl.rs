@@ -346,16 +346,78 @@ struct GlFns {
     image_target_texture: unsafe extern "C" fn(u32, *mut c_void),
 }
 
+/// Most DMA-BUF images that `Gl` keeps. A PipeWire stream cycles through
+/// a small set of buffers (often 2 to 8).
+const IMAGE_CACHE: usize = 8;
+/// An image that no blit used in this many blits leaves the cache: its
+/// buffer is likely gone (the stream negotiated new buffers).
+const IMAGE_MAX_IDLE: u64 = 300;
+
+/// The identity of a DMA-BUF frame: the device and inode of each plane
+/// buffer, the plane layout and the format. The fds of a frame are
+/// duplicates, so the fd numbers change from frame to frame, but the inode
+/// of a buffer stays. An inode is not used again while a cached image
+/// holds its buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImageKey {
+    /// (device, inode, offset, pitch) of each plane.
+    planes: Vec<(u64, u64, u32, u32)>,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    modifier: u64,
+}
+
+impl ImageKey {
+    /// The key of `buf`, or `None` when `fstat` of a plane fd fails.
+    fn of(buf: &DmaBuf<'_>) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        let planes = buf
+            .planes
+            .iter()
+            .map(|p| {
+                // SAFETY: `st` is a valid out buffer; fstat of a live fd
+                // writes it and touches no other memory.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                (unsafe { libc::fstat(p.fd.as_raw_fd(), &mut st) } == 0)
+                    .then_some((st.st_dev, st.st_ino, p.offset, p.pitch))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            planes,
+            width: buf.width,
+            height: buf.height,
+            fourcc: buf.fourcc,
+            modifier: buf.modifier,
+        })
+    }
+}
+
+/// A DMA-BUF imported as an EGLImage, with a texture and a read
+/// framebuffer bound to it. The blit of a later frame in the same buffer
+/// reuses it: the import (an `eglCreateImage` and its driver calls) runs
+/// once per buffer, not once per frame.
+struct Image {
+    key: Option<ImageKey>,
+    image: EGLImage,
+    texture: u32,
+    fbo: u32,
+    /// The blit count at the last use.
+    used: u64,
+}
+
 /// A surfaceless desktop GL context with a target texture for the blit.
 pub(super) struct Gl {
     display: Display,
     ctx: EGLContext,
     fns: GlFns,
-    /// Source texture (the EGLImage) and target texture.
-    textures: [u32; 2],
-    /// Read and draw framebuffers.
-    fbos: [u32; 2],
+    /// The target texture and its draw framebuffer.
+    target: u32,
+    draw_fbo: u32,
     size: (u32, u32),
+    /// Imported DMA-BUF buffers, at most `IMAGE_CACHE`.
+    images: Vec<Image>,
+    blits: u64,
 }
 
 // SAFETY: the context is made current on the calling thread at the start
@@ -412,15 +474,17 @@ impl Gl {
             display,
             ctx,
             fns,
-            textures: [0; 2],
-            fbos: [0; 2],
+            target: 0,
+            draw_fbo: 0,
             size: (0, 0),
+            images: Vec::new(),
+            blits: 0,
         };
         gl.make_current()?;
-        // SAFETY: the context is current; the arrays have room for 2 names.
+        // SAFETY: the context is current; each out pointer has room for 1 name.
         unsafe {
-            (gl.fns.gen_textures)(2, gl.textures.as_mut_ptr());
-            (gl.fns.gen_framebuffers)(2, gl.fbos.as_mut_ptr());
+            (gl.fns.gen_textures)(1, &mut gl.target);
+            (gl.fns.gen_framebuffers)(1, &mut gl.draw_fbo);
         }
         // The owner can move the importer to another thread. A context can
         // be current on one thread only, so release it here.
@@ -487,7 +551,7 @@ impl Gl {
     /// it is new (the caller registers it with CUDA again).
     pub(super) fn target(&mut self, width: u32, height: u32) -> Result<(u32, bool), ImportError> {
         if self.size == (width, height) {
-            return Ok((self.textures[1], false));
+            return Ok((self.target, false));
         }
         self.make_current()?;
         let f = &self.fns;
@@ -495,9 +559,9 @@ impl Gl {
         // old storage. No mipmaps: the texture is complete with NEAREST,
         // which CUDA needs to register it.
         unsafe {
-            (f.delete_textures)(1, &self.textures[1]);
-            (f.gen_textures)(1, &mut self.textures[1]);
-            (f.bind_texture)(GL_TEXTURE_2D, self.textures[1]);
+            (f.delete_textures)(1, &self.target);
+            (f.gen_textures)(1, &mut self.target);
+            (f.bind_texture)(GL_TEXTURE_2D, self.target);
             (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             (f.tex_image_2d)(
@@ -512,12 +576,12 @@ impl Gl {
                 std::ptr::null(),
             );
             (f.bind_texture)(GL_TEXTURE_2D, 0);
-            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.fbos[1]);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
             (f.framebuffer_texture_2d)(
                 GL_DRAW_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
                 GL_TEXTURE_2D,
-                self.textures[1],
+                self.target,
                 0,
             );
             let status = (f.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
@@ -528,7 +592,7 @@ impl Gl {
             self.gl_error("target texture")?;
         }
         self.size = (width, height);
-        Ok((self.textures[1], true))
+        Ok((self.target, true))
     }
 
     fn gl_error(&self, what: &str) -> Result<(), ImportError> {
@@ -539,11 +603,68 @@ impl Gl {
         }
     }
 
-    /// Imports `buf` as an EGLImage and blits it into the target texture.
-    /// Call `target` first with the same size. GL queues the blit; a CUDA
-    /// map of the target waits for it.
+    /// Blits `buf` into the target texture. Call `target` first with the
+    /// same size. GL queues the blit; a CUDA map of the target waits for
+    /// it. The first frame of a buffer imports the buffer (an EGLImage);
+    /// later frames of the same buffer reuse the import.
     pub(super) fn blit(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
         self.make_current()?;
+        self.blits += 1;
+        self.drop_idle_images();
+        let key = ImageKey::of(buf);
+        let index = match key
+            .as_ref()
+            .and_then(|k| self.images.iter().position(|i| i.key.as_ref() == Some(k)))
+        {
+            Some(i) => i,
+            None => {
+                let image = self.import(buf, key)?;
+                if self.images.len() >= IMAGE_CACHE
+                    && let Some(lru) = (0..self.images.len()).min_by_key(|&i| self.images[i].used)
+                {
+                    let old = self.images.swap_remove(lru);
+                    self.destroy_image(old);
+                }
+                self.images.push(image);
+                self.images.len() - 1
+            }
+        };
+        self.images[index].used = self.blits;
+        let fbo = self.images[index].fbo;
+        let f = &self.fns;
+        let (w, h) = (buf.width as i32, buf.height as i32);
+        // SAFETY: the context is current; both framebuffers are complete
+        // framebuffers of this context.
+        let r = unsafe {
+            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
+            (f.blit_framebuffer)(
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                GL_COLOR_BUFFER_BIT,
+                GL_NEAREST as u32,
+            );
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
+            self.gl_error("DMA-BUF blit")
+        };
+        // An image with no key (fstat failed) cannot be found again.
+        if self.images[index].key.is_none() {
+            let image = self.images.swap_remove(index);
+            self.destroy_image(image);
+        }
+        r
+    }
+
+    /// Imports `buf` as an EGLImage with a texture and a complete read
+    /// framebuffer. The context is current.
+    fn import(&mut self, buf: &DmaBuf<'_>, key: Option<ImageKey>) -> Result<Image, ImportError> {
         let egl = &self.display.egl;
         let attribs = image_attribs(buf);
         // SAFETY: `attribs` is an EGL_NONE-terminated list whose fds live
@@ -562,60 +683,68 @@ impl Gl {
             let e = egl.error("eglCreateImage");
             return Err(ImportError::rejected(e.msg));
         }
+        let mut out = Image {
+            key,
+            image,
+            texture: 0,
+            fbo: 0,
+            used: self.blits,
+        };
         let f = &self.fns;
-        let (w, h) = (buf.width as i32, buf.height as i32);
-        // SAFETY: the context is current, `image` is valid, and the
-        // textures and framebuffers are names of this context.
-        unsafe {
-            (f.bind_texture)(GL_TEXTURE_2D, self.textures[0]);
+        // SAFETY: the context is current and `image` is valid. The new
+        // names belong to this context.
+        let status = unsafe {
+            (f.gen_textures)(1, &mut out.texture);
+            (f.bind_texture)(GL_TEXTURE_2D, out.texture);
             (f.image_target_texture)(GL_TEXTURE_2D, image);
             (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             (f.bind_texture)(GL_TEXTURE_2D, 0);
-            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.fbos[0]);
+            (f.gen_framebuffers)(1, &mut out.fbo);
+            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, out.fbo);
             (f.framebuffer_texture_2d)(
                 GL_READ_FRAMEBUFFER,
                 GL_COLOR_ATTACHMENT0,
                 GL_TEXTURE_2D,
-                self.textures[0],
+                out.texture,
                 0,
             );
             let status = (f.check_framebuffer_status)(GL_READ_FRAMEBUFFER);
-            if status == GL_FRAMEBUFFER_COMPLETE {
-                (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.fbos[1]);
-                (f.blit_framebuffer)(
-                    0,
-                    0,
-                    w,
-                    h,
-                    0,
-                    0,
-                    w,
-                    h,
-                    GL_COLOR_BUFFER_BIT,
-                    GL_NEAREST as u32,
-                );
-                (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
-            }
-            // Detach the image, so the texture keeps no reference to the
-            // DMA-BUF after this frame.
-            (f.framebuffer_texture_2d)(
-                GL_READ_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                0,
-                0,
-            );
             (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
-            let r = if status == GL_FRAMEBUFFER_COMPLETE {
-                self.gl_error("DMA-BUF blit")
-            } else {
-                Err(ImportError::rejected(format!(
-                    "DMA-BUF framebuffer status {status:#x}"
-                )))
-            };
-            (egl.destroy_image)(self.display.dpy, image);
-            r
+            status
+        };
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            self.destroy_image(out);
+            return Err(ImportError::rejected(format!(
+                "DMA-BUF framebuffer status {status:#x}"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Frees an image. The context is current.
+    fn destroy_image(&self, image: Image) {
+        let f = &self.fns;
+        // SAFETY: the context is current; the names and the image belong
+        // to it and no framebuffer binding refers to them.
+        unsafe {
+            (f.delete_framebuffers)(1, &image.fbo);
+            (f.delete_textures)(1, &image.texture);
+            (self.display.egl.destroy_image)(self.display.dpy, image.image);
+        }
+    }
+
+    /// Frees the images that no blit used for `IMAGE_MAX_IDLE` blits. The
+    /// context is current.
+    fn drop_idle_images(&mut self) {
+        let now = self.blits;
+        while let Some(i) = self
+            .images
+            .iter()
+            .position(|i| now - i.used > IMAGE_MAX_IDLE)
+        {
+            let image = self.images.swap_remove(i);
+            self.destroy_image(image);
         }
     }
 }
@@ -623,10 +752,13 @@ impl Gl {
 impl Drop for Gl {
     fn drop(&mut self) {
         if self.make_current().is_ok() {
+            for image in std::mem::take(&mut self.images) {
+                self.destroy_image(image);
+            }
             // SAFETY: the context is current; the names belong to it.
             unsafe {
-                (self.fns.delete_framebuffers)(2, self.fbos.as_ptr());
-                (self.fns.delete_textures)(2, self.textures.as_ptr());
+                (self.fns.delete_framebuffers)(1, &self.draw_fbo);
+                (self.fns.delete_textures)(1, &self.target);
             }
         }
         // The API binding is per thread: bind it here, on the thread that

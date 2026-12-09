@@ -44,19 +44,22 @@ Run in a second terminal. It writes one line every 60 s for 2 h (120 samples).
 
 ```sh
 PID=$(cat /tmp/revry-soak/pid)
-echo "t_s rss_kb fds threads cpu_pct drops buffer_s" > /tmp/revry-soak/samples.txt
+echo "t_s rss_kb anon_kb fds threads cpu_pct drops buffer_s" > /tmp/revry-soak/samples.txt
 for i in $(seq 0 120); do
   rss=$(awk '/VmRSS/{print $2}' /proc/$PID/status)
+  anon=$(awk '/RssAnon/{print $2}' /proc/$PID/status)
   fds=$(ls /proc/$PID/fd | wc -l)
   thr=$(awk '/Threads/{print $2}' /proc/$PID/status)
   cpu=$(ps -o %cpu= -p $PID)
   st=$(/root/projects/revry/target/release/revry status)
   drops=$(echo "$st" | awk '/drops/{print $2}')
   buf=$(echo "$st" | awk '/buffer_seconds/{print $2}')
-  echo "$((i*60)) $rss $fds $thr $cpu $drops $buf" >> /tmp/revry-soak/samples.txt
+  echo "$((i*60)) $rss $anon $fds $thr $cpu $drops $buf" >> /tmp/revry-soak/samples.txt
   sleep 60
 done
 ```
+
+`VmRSS` includes the mappings of the GPU driver (`/dev/nvidiactl` and the NVIDIA libraries, about 140 MB with NVENC). The driver maps them when the encoder opens and unmaps them when it closes, so `VmRSS` changes at a pause and a resume. `RssAnon` is the memory of the daemon itself (heap and replay buffer). The RSS limit uses `RssAnon`.
 
 `%cpu` from `ps` is the mean since start. For the CPU limit, also record a 60 s window each 10 min:
 
@@ -84,10 +87,15 @@ Clip validity, for each clip:
 for f in /tmp/revry-soak/clips/*.mkv; do
   ffprobe -v error -show_entries format=duration:stream=codec_name,codec_type,width,height \
     -of compact "$f" > /tmp/revry-soak/probe.txt || echo "BAD $f"
-  ffmpeg -v error -i "$f" -f null - 2>> /tmp/revry-soak/decode.txt || echo "DECODE FAIL $f"
+  ffmpeg -v error -i "$f" -map 0:v -f null - 2>> /tmp/revry-soak/decode.txt || echo "DECODE FAIL $f"
+  ffprobe -v error -select_streams v:0 -count_packets \
+    -show_entries stream=r_frame_rate,avg_frame_rate,nb_read_packets:format=duration \
+    -of compact "$f" >> /tmp/revry-soak/rate.txt
 done
 wc -c /tmp/revry-soak/decode.txt
 ```
+
+The video has a constant frame rate at the profile `fps` (60 on the RTX 2060), whatever the monitor refresh rate. Expected in `rate.txt`: `r_frame_rate=60/1` and `avg_frame_rate=60/1`, and `nb_read_packets` is 60 times the duration, plus or minus 5. The decode with `-map 0:v` prints nothing: a "non monotonically increasing dts" line means frames closer than 1/60 s.
 
 Also check, for each clip: first frame is a keyframe, the video duration is within 2 s of `buffer_seconds`, the audio tracks count equals the expected tracks, audio and video start within 100 ms of each other:
 
@@ -111,13 +119,14 @@ All of these must hold.
 | Metric | Limit |
 | --- | --- |
 | Daemon alive at 2 h, no restart, no panic in the log | yes |
-| RSS | below 150 MB plus the replay buffer; the slope from min 10 to min 120 is below 2 MB per hour |
+| RSS (`RssAnon`, driver mappings not counted) | below 150 MB plus the replay buffer; the slope from min 10 to min 120 is below 2 MB per hour; after the pause and resume at min 30 it returns to its level before the pause, plus or minus 10 MB, once the buffer is full again |
 | File descriptors | no growth: last sample is at most the first sample plus 5 |
 | Threads | no growth: last sample equals the first sample, plus or minus 2 |
 | CPU, 60 s windows | below 3 % on each window; the mean of all windows below 3 % |
 | `drops` | 0 from min 0 to min 120 at 60 fps; if not 0, the rate stays below 0.1 % of the frames and does not grow with time |
 | `buffer_seconds` | reaches the configured length and stays there (after the fill time) |
-| Clips | 12 of 12 from `revry clip`, plus the 2 hotkey clips, all valid: `ffprobe` exit 0, full decode with no error, first frame is a keyframe |
+| Clips | 12 of 12 from `revry clip`, plus the 2 hotkey clips, all valid: `ffprobe` exit 0, video decode (`-map 0:v -f null -`) with no output, first frame is a keyframe |
+| Frame rate | each clip: `r_frame_rate` and `avg_frame_rate` are `60/1`, packets are 60 per second of duration, plus or minus 5 |
 | Clip duration | within 2 s of the buffer length |
 | Audio | expected track count in each clip; no track missing after the pause at min 30 |
 | Pause and resume | `buffering` is true again in 5 s; the first clip after it is valid |
