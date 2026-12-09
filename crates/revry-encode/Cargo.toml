@@ -9,7 +9,15 @@ description = "Revry encode: encoder backends, replay ring buffer and stream-cop
 
 [dependencies]
 revry-core = { workspace = true }
-ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "filter", "format", "software-scaling", "software-resampling"] }
+libc.workspace = true
+# libEGL and libcuda load at run time, so the binary runs without them.
+libloading = "0.8"
+
+[features]
+# Test builds only: `REVRY_TEST_REJECT_MODIFIER=<hex>` makes the importer
+# reject buffers with that modifier, to prove the drop-modifier fallback.
+test-reject = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -70,11 +70,6 @@ pub enum CapturePath {
     Shm,
     /// Drop this buffer. The consumer keeps the last good frame.
     Skip,
-    /// Drop this buffer and renegotiate the stream with SHM formats only.
-    RenegotiateShm,
-    /// The buffer cannot give a correct image. The capture stops with an
-    /// error, so the output never goes black without a reason.
-    Fail,
 }
 
 /// Stream state that the selection needs.
@@ -83,12 +78,6 @@ pub struct NegotiatedParams {
     /// Modifier of the negotiated format. `None` if the format has no
     /// modifier property (an SHM format).
     pub modifier: Option<u64>,
-    /// The consumer reported that a DMA-BUF import failed.
-    pub dmabuf_import_failed: bool,
-    /// The producer accepted the SHM-first formats (`update_params`
-    /// returned success). This does not need a new Format param: a producer
-    /// that has only DMA-BUF keeps its format.
-    pub shm_renegotiated: bool,
 }
 
 /// Facts about one buffer.
@@ -114,74 +103,42 @@ pub struct PathDecision {
 /// Selects the path for one buffer.
 ///
 /// - A corrupted buffer is skipped.
-/// - MemFd and MemPtr buffers use the SHM path if they are mapped and not empty.
-/// - A DMA-BUF buffer causes a renegotiation to SHM if the consumer reported
-///   an import failure, or if the modifier is missing or
-///   `DRM_FORMAT_MOD_INVALID` (the NVIDIA failure case).
-/// - After one SHM renegotiation, the producer offers DMA-BUF only, and a
-///   second renegotiation cannot help. A DMA-BUF buffer that is still not
-///   usable (import failure, no modifier or `DRM_FORMAT_MOD_INVALID`) is
-///   copied out on the SHM path if PipeWire mapped it and the layout is
-///   linear (LINEAR, or the implicit modifier that a CPU map gives
-///   linearly). Else the capture fails with an error. A usable DMA-BUF
-///   (explicit modifier, no import failure) passes through.
+/// - MemFd and MemPtr buffers use the SHM path if they are mapped and not
+///   empty.
+/// - A DMA-BUF buffer of a format with a modifier goes to the consumer.
+///   Revry offers only modifiers that the consumer can import. If an
+///   import fails, the consumer reports the modifier and the stream
+///   negotiates again without it (see `DmaBufFormats`).
+/// - A DMA-BUF buffer of a format without a modifier is not a buffer that
+///   Revry asked for. If PipeWire mapped it and it is not empty, Revry
+///   copies it out (an implicit layout maps linearly). Else it is skipped.
 /// - Other data types are skipped.
 pub fn select_path(params: &NegotiatedParams, buf: &BufferInfo) -> PathDecision {
     let decide = |path, reason| PathDecision { path, reason };
     if buf.corrupted {
         return decide(CapturePath::Skip, "chunk flagged corrupted");
     }
+    let shm = |what_mapped, what_empty, what_ok| {
+        if !buf.mapped {
+            decide(CapturePath::Skip, what_mapped)
+        } else if buf.chunk_size == 0 {
+            decide(CapturePath::Skip, what_empty)
+        } else {
+            decide(CapturePath::Shm, what_ok)
+        }
+    };
     match buf.data_type {
         BufferDataType::MemFd | BufferDataType::MemPtr => {
-            if !buf.mapped {
-                decide(CapturePath::Skip, "SHM buffer not mapped")
-            } else if buf.chunk_size == 0 {
-                decide(CapturePath::Skip, "SHM buffer empty")
-            } else {
-                decide(CapturePath::Shm, "SHM buffer")
-            }
+            shm("SHM buffer not mapped", "SHM buffer empty", "SHM buffer")
         }
-        BufferDataType::DmaBuf => {
-            let unusable = params.dmabuf_import_failed
-                || matches!(params.modifier, None | Some(drm::MOD_INVALID));
-            if params.shm_renegotiated {
-                if !unusable {
-                    decide(CapturePath::DmaBuf, "DMA-BUF with explicit modifier")
-                } else if !buf.mapped {
-                    decide(
-                        CapturePath::Fail,
-                        "producer offers DMA-BUF only, the buffer is not usable and not CPU-mappable",
-                    )
-                } else if matches!(
-                    params.modifier,
-                    None | Some(drm::MOD_LINEAR) | Some(drm::MOD_INVALID)
-                ) {
-                    decide(
-                        CapturePath::Shm,
-                        "producer offers DMA-BUF only; copy out the mapped linear buffer",
-                    )
-                } else {
-                    decide(
-                        CapturePath::Fail,
-                        "producer offers DMA-BUF only, the import failed and the modifier is tiled",
-                    )
-                }
-            } else if params.dmabuf_import_failed {
-                decide(
-                    CapturePath::RenegotiateShm,
-                    "consumer DMA-BUF import failed",
-                )
-            } else {
-                match params.modifier {
-                    None => decide(CapturePath::RenegotiateShm, "DMA-BUF without modifier"),
-                    Some(drm::MOD_INVALID) => decide(
-                        CapturePath::RenegotiateShm,
-                        "DRM_FORMAT_MOD_INVALID (implicit modifier)",
-                    ),
-                    Some(_) => decide(CapturePath::DmaBuf, "DMA-BUF with explicit modifier"),
-                }
-            }
-        }
+        BufferDataType::DmaBuf => match params.modifier {
+            Some(_) => decide(CapturePath::DmaBuf, "DMA-BUF with modifier"),
+            None => shm(
+                "DMA-BUF without modifier, not mapped",
+                "DMA-BUF without modifier, empty",
+                "DMA-BUF without modifier; copy out the mapped buffer",
+            ),
+        },
         BufferDataType::Other(_) => decide(CapturePath::Skip, "unsupported buffer data type"),
     }
 }
@@ -248,10 +205,10 @@ pub struct Diagnostics {
     pub buffer_size: u32,
     /// Frames sent to the consumer.
     pub frames: u64,
-    /// Buffers dropped (skip, renegotiation, or a full channel).
+    /// Buffers dropped (skip, or a full channel).
     pub dropped: u64,
-    /// The stream renegotiated to SHM formats.
-    pub shm_renegotiated: bool,
+    /// Negotiations after a DMA-BUF import failure.
+    pub renegotiations: u32,
 }
 
 impl Diagnostics {
@@ -291,9 +248,7 @@ impl Diagnostics {
         self.buffer_size = size;
         match decision.path {
             CapturePath::DmaBuf | CapturePath::Shm => {}
-            CapturePath::Skip | CapturePath::RenegotiateShm | CapturePath::Fail => {
-                self.dropped += 1
-            }
+            CapturePath::Skip => self.dropped += 1,
         }
         changed
     }
@@ -307,7 +262,7 @@ impl Diagnostics {
             Some(m) => format!("{m:#x}"),
         };
         format!(
-            "backend={:?} format={} spa={:?} size={}x{} modifier={} data={:?} path={:?} ({}) buffer={}B frames={} dropped={} shm_renegotiated={}",
+            "backend={:?} format={} spa={:?} size={}x{} modifier={} data={:?} path={:?} ({}) buffer={}B frames={} dropped={} renegotiations={}",
             self.backend,
             fourcc,
             self.spa_format,
@@ -320,7 +275,7 @@ impl Diagnostics {
             self.buffer_size,
             self.frames,
             self.dropped,
-            self.shm_renegotiated,
+            self.renegotiations,
         )
     }
 }
@@ -339,10 +294,7 @@ mod tests {
     }
 
     fn params(modifier: Option<u64>) -> NegotiatedParams {
-        NegotiatedParams {
-            modifier,
-            ..Default::default()
-        }
+        NegotiatedParams { modifier }
     }
 
     #[test]
@@ -363,9 +315,11 @@ mod tests {
     }
 
     #[test]
-    fn dmabuf_with_explicit_modifier_passes() {
-        let d = select_path(&params(Some(drm::MOD_LINEAR)), &buf(BufferDataType::DmaBuf));
-        assert_eq!(d.path, CapturePath::DmaBuf);
+    fn dmabuf_with_modifier_passes() {
+        for m in [drm::MOD_LINEAR, 0x0300_0000_0060_6014] {
+            let d = select_path(&params(Some(m)), &buf(BufferDataType::DmaBuf));
+            assert_eq!(d.path, CapturePath::DmaBuf);
+        }
     }
 
     #[test]
@@ -380,97 +334,15 @@ mod tests {
     }
 
     #[test]
-    fn mod_invalid_falls_back_to_shm() {
-        let d = select_path(
-            &params(Some(drm::MOD_INVALID)),
-            &buf(BufferDataType::DmaBuf),
-        );
-        assert_eq!(d.path, CapturePath::RenegotiateShm);
-        assert!(d.reason.contains("MOD_INVALID"));
-    }
-
-    #[test]
-    fn dmabuf_without_modifier_falls_back_to_shm() {
+    fn dmabuf_without_modifier_is_copied_or_skipped() {
         let d = select_path(&params(None), &buf(BufferDataType::DmaBuf));
-        assert_eq!(d.path, CapturePath::RenegotiateShm);
-    }
-
-    #[test]
-    fn import_failure_falls_back_to_shm() {
-        let p = NegotiatedParams {
-            modifier: Some(drm::MOD_LINEAR),
-            dmabuf_import_failed: true,
-            shm_renegotiated: false,
-        };
-        assert_eq!(
-            select_path(&p, &buf(BufferDataType::DmaBuf)).path,
-            CapturePath::RenegotiateShm
-        );
-    }
-
-    fn renegotiated(modifier: Option<u64>, import_failed: bool) -> NegotiatedParams {
-        NegotiatedParams {
-            modifier,
-            dmabuf_import_failed: import_failed,
-            shm_renegotiated: true,
-        }
-    }
-
-    #[test]
-    fn no_second_renegotiation() {
-        // Every unusable case, mapped and not mapped: never RenegotiateShm.
-        for (m, failed) in [
-            (Some(drm::MOD_INVALID), false),
-            (Some(drm::MOD_INVALID), true),
-            (None, false),
-            (Some(drm::MOD_LINEAR), true),
-            (Some(0x0100_0000_0000_0001), true),
-        ] {
-            for mapped in [true, false] {
-                let mut b = buf(BufferDataType::DmaBuf);
-                b.mapped = mapped;
-                let d = select_path(&renegotiated(m, failed), &b);
-                assert_ne!(d.path, CapturePath::RenegotiateShm, "{m:?} {failed}");
-                assert_ne!(d.path, CapturePath::Skip, "{m:?} {failed}");
-            }
-        }
-    }
-
-    #[test]
-    fn renegotiated_mapped_linear_dmabuf_is_copied() {
-        let b = buf(BufferDataType::DmaBuf);
-        for p in [
-            renegotiated(Some(drm::MOD_INVALID), false),
-            renegotiated(Some(drm::MOD_INVALID), true),
-            renegotiated(Some(drm::MOD_LINEAR), true),
-            renegotiated(None, false),
-        ] {
-            assert_eq!(select_path(&p, &b).path, CapturePath::Shm, "{p:?}");
-        }
-    }
-
-    #[test]
-    fn renegotiated_unusable_dmabuf_fails() {
+        assert_eq!(d.path, CapturePath::Shm);
         let mut b = buf(BufferDataType::DmaBuf);
         b.mapped = false;
-        let d = select_path(&renegotiated(Some(drm::MOD_INVALID), false), &b);
-        assert_eq!(d.path, CapturePath::Fail);
-        assert!(d.reason.contains("not CPU-mappable"));
-        // Mapped, but tiled and the import failed: a copy gives garbage.
-        let d = select_path(
-            &renegotiated(Some(0x0100_0000_0000_0001), true),
-            &buf(BufferDataType::DmaBuf),
-        );
-        assert_eq!(d.path, CapturePath::Fail);
-    }
-
-    #[test]
-    fn renegotiated_usable_dmabuf_passes() {
-        let p = renegotiated(Some(0x0100_0000_0000_0001), false);
-        assert_eq!(
-            select_path(&p, &buf(BufferDataType::DmaBuf)).path,
-            CapturePath::DmaBuf
-        );
+        assert_eq!(select_path(&params(None), &b).path, CapturePath::Skip);
+        let mut b = buf(BufferDataType::DmaBuf);
+        b.chunk_size = 0;
+        assert_eq!(select_path(&params(None), &b).path, CapturePath::Skip);
     }
 
     #[test]
@@ -515,10 +387,9 @@ mod tests {
         let dec = select_path(&params(None), &buf(BufferDataType::MemFd));
         assert!(d.record_buffer(BufferDataType::MemFd, dec, 100));
         assert!(!d.record_buffer(BufferDataType::MemFd, dec, 100));
-        let dec = select_path(
-            &params(Some(drm::MOD_INVALID)),
-            &buf(BufferDataType::DmaBuf),
-        );
+        let mut b = buf(BufferDataType::DmaBuf);
+        b.mapped = false;
+        let dec = select_path(&params(None), &b);
         assert!(d.record_buffer(BufferDataType::DmaBuf, dec, 100));
         assert_eq!(d.dropped, 1);
     }

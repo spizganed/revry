@@ -5,8 +5,10 @@
 //!   frames over a bounded channel. When the channel is full, the source
 //!   drops the frame and counts it, so capture never blocks.
 //! - video encode: converts each frame, opens the encoder on the first
-//!   frame (and again when the size changes), pushes packets to the
-//!   `ReplayBuffer` (stream 0).
+//!   frame (and again when the size or the frame kind changes), pushes
+//!   packets to the `ReplayBuffer` (stream 0). A DMA-BUF frame goes to the
+//!   GPU importer. The encoder then takes GPU frames. With no importer,
+//!   the capture offers SHM only.
 //! - audio source: PipeWire (`AudioCapture`) or synthetic sine tones.
 //! - audio encode: mixes the chunks into 20 ms blocks per track and
 //!   pushes Opus packets to the same buffer (streams 1..).
@@ -21,13 +23,16 @@ use crossbeam_channel::{Receiver as FrameRx, RecvTimeoutError, Sender as FrameTx
 use revry_audio::{AudioCapture, AudioChunk, Mixer, RoutingRules, Track};
 use revry_capture::frame::{drm, monotonic_ns};
 use revry_capture::x11::X11Capture;
-use revry_capture::{CaptureConfig, CaptureError, CaptureSource, CapturedFrame, FrameData};
+use revry_capture::{
+    CaptureConfig, CaptureError, CaptureSource, CapturedFrame, DmaBufFormats, FrameData,
+};
 use revry_core::GpuProfile;
 use revry_encode::{
-    AudioEncoder, BackendPreference, Encoder, ReplayBuffer, Snapshot, StreamParams, candidates,
+    AudioEncoder, BackendPreference, Encoder, GpuFrame, Importer, ReplayBuffer, Snapshot,
+    StreamParams, VideoFrame, candidates,
 };
 
-use crate::convert::{ConvertError, to_video_frame};
+use crate::convert::{to_dmabuf, to_video_frame};
 
 /// Frames that wait for the encoder. More frames are dropped.
 const VIDEO_QUEUE: usize = 3;
@@ -231,6 +236,7 @@ impl Pipeline {
 
         let (frame_tx, frame_rx) = crossbeam_channel::bounded(VIDEO_QUEUE);
         let (chunk_tx, chunk_rx) = mpsc::sync_channel(AUDIO_QUEUE);
+        let mut importer = None;
         let fps = match spec.source {
             Source::Capture => {
                 let x11_fps = spec.profile.recommended.fps;
@@ -250,6 +256,7 @@ impl Pipeline {
                         );
                     }
                 }
+                importer = open_importer(spec, &mut cap);
                 cap.start(frame_tx)?;
                 log::info!("capture: {:?} backend", cap.kind());
                 p.capture = Some(Arc::new(Mutex::new(cap)));
@@ -275,7 +282,15 @@ impl Pipeline {
 
         let (h, f, cap) = (handle.clone(), Arc::clone(&flags), p.capture.clone());
         p.spawn("revry-video-enc", move || {
-            video_loop(&frame_rx, &candidates, fps, &h, &f, cap.as_deref())
+            video_loop(
+                &frame_rx,
+                &candidates,
+                fps,
+                importer,
+                &h,
+                &f,
+                cap.as_deref(),
+            )
         })?;
         let (h, f) = (handle, Arc::clone(&flags));
         p.spawn("revry-audio-enc", move || {
@@ -338,10 +353,139 @@ impl Drop for Pipeline {
     }
 }
 
+/// Opens the GPU importer of the profile vendor and gives the capture the
+/// DMA-BUF formats that it can import. Without an importer the capture
+/// offers SHM only.
+fn open_importer(spec: &PipelineSpec, cap: &mut CaptureSource) -> Option<Importer> {
+    // Only the Wayland stream takes DMA-BUF.
+    if spec.preference == BackendPreference::Software || !matches!(cap, CaptureSource::Wayland(_)) {
+        return None;
+    }
+    let vendor = spec.profile.architecture.vendor;
+    let importer = match Importer::open(vendor) {
+        Ok(i) => i,
+        Err(e) => {
+            log::info!("DMA-BUF import is off ({vendor:?}: {e}); capture uses SHM");
+            return None;
+        }
+    };
+    let formats = DmaBufFormats::query(|fourcc| importer.modifiers(fourcc));
+    if formats.is_empty() {
+        log::info!("DMA-BUF import is off: no importable modifier; capture uses SHM");
+        return None;
+    }
+    log::info!("DMA-BUF import: {importer:?}");
+    cap.set_dmabuf_formats(formats);
+    Some(importer)
+}
+
+/// One frame for the encoder.
+enum Input<'a> {
+    Cpu(VideoFrame<'a>),
+    Gpu(GpuFrame),
+}
+
+impl Input<'_> {
+    fn pts_ns(&self) -> i64 {
+        match self {
+            Self::Cpu(v) => v.pts_ns,
+            Self::Gpu(g) => g.pts_ns,
+        }
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Cpu(v) => (v.width, v.height),
+            Self::Gpu(g) => (g.width(), g.height()),
+        }
+    }
+
+    fn is_gpu(&self) -> bool {
+        matches!(self, Self::Gpu(_))
+    }
+}
+
+/// Consecutive import failures that are not a rejected buffer. After this
+/// many the importer counts as broken and the capture goes to SHM.
+const TRANSIENT_FAILURES: u32 = 30;
+
+/// What to do after one failed import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportAction {
+    /// Drop the frame. The next frame can work (memory, a resize).
+    Skip,
+    /// The driver rejects this modifier. Stop offering it.
+    DropModifier,
+    /// The importer fails again and again. Stop offering DMA-BUF.
+    DropAll,
+}
+
+/// `rejected`: the buffer itself is the cause. `streak`: failures in a row,
+/// this one included.
+fn import_action(rejected: bool, streak: u32) -> ImportAction {
+    if rejected {
+        ImportAction::DropModifier
+    } else if streak >= TRANSIENT_FAILURES {
+        ImportAction::DropAll
+    } else {
+        ImportAction::Skip
+    }
+}
+
+/// Imports a DMA-BUF frame. On a failure it counts the drop and, when
+/// `import_action` says so, tells the capture to stop offering the
+/// modifier (or all modifiers), so the stream settles on a format that
+/// works.
+fn import_dmabuf(
+    frame: &CapturedFrame,
+    importer: Option<&mut Importer>,
+    flags: &Flags,
+    capture: Option<&Mutex<CaptureSource>>,
+    err_log: &mut RateLog,
+    streak: &mut u32,
+) -> Option<GpuFrame> {
+    let modifier = match &frame.data {
+        FrameData::DmaBuf { modifier, .. } => Some(*modifier),
+        FrameData::Shm { .. } => None,
+    };
+    let result = match (importer, to_dmabuf(frame)) {
+        (Some(i), Some(d)) => i
+            .import(&d, i64::try_from(frame.pts_ns).unwrap_or(i64::MAX))
+            .map_err(|e| (e.msg, Some(e.rejected))),
+        (None, _) => Err(("no importer".to_string(), None)),
+        (_, None) => Err(("bad DMA-BUF plane list".to_string(), Some(true))),
+    };
+    match result {
+        Ok(g) => {
+            *streak = 0;
+            Some(g)
+        }
+        // `rejected` is `None` when there is no importer.
+        Err((e, rejected)) => {
+            flags.drops.fetch_add(1, Ordering::Relaxed);
+            *streak += 1;
+            let report = match rejected {
+                None => Some(None),
+                Some(r) => match import_action(r, *streak) {
+                    ImportAction::Skip => None,
+                    ImportAction::DropModifier => Some(modifier),
+                    ImportAction::DropAll => Some(None),
+                },
+            };
+            if let (Some(m), Some(c)) = (report, capture) {
+                lock(c).report_dmabuf_failure(m);
+            }
+            err_log.log(|n| log::warn!("video: DMA-BUF import failed: {e} (+{n} more)"));
+            None
+        }
+    }
+}
+
 fn video_loop(
     rx: &FrameRx<CapturedFrame>,
     candidates: &[revry_encode::Candidate],
     fps: u32,
+    mut importer: Option<Importer>,
     handle: &BufferHandle,
     flags: &Flags,
     capture: Option<&Mutex<CaptureSource>>,
@@ -350,6 +494,7 @@ fn video_loop(
     let mut scratch = Vec::new();
     let mut last_pts = i64::MIN;
     let mut err_log = RateLog::new(Duration::from_secs(5));
+    let mut import_streak = 0u32;
     while !flags.stop.load(Ordering::Relaxed) {
         let frame = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(f) => f,
@@ -365,34 +510,73 @@ fn video_loop(
                 return;
             }
         };
-        let vf = match to_video_frame(&frame, &mut scratch) {
-            Ok(v) => v,
-            Err(e) => {
-                flags.drops.fetch_add(1, Ordering::Relaxed);
-                if e == ConvertError::DmaBuf
-                    && let Some(c) = capture
-                {
-                    lock(c).report_dmabuf_import_failure();
+        let input = if matches!(frame.data, FrameData::DmaBuf { .. }) {
+            let gpu = import_dmabuf(
+                &frame,
+                importer.as_mut(),
+                flags,
+                capture,
+                &mut err_log,
+                &mut import_streak,
+            );
+            // The import is complete: the buffer goes back to the producer.
+            drop(frame);
+            match gpu {
+                Some(g) => Input::Gpu(g),
+                None => continue,
+            }
+        } else {
+            match to_video_frame(&frame, &mut scratch) {
+                Ok(v) => Input::Cpu(v),
+                Err(e) => {
+                    flags.drops.fetch_add(1, Ordering::Relaxed);
+                    err_log.log(|n| log::warn!("video: frame skipped: {e:?} (+{n} more)"));
+                    continue;
                 }
-                err_log.log(|n| log::warn!("video: frame skipped: {e:?} (+{n} more)"));
-                continue;
             }
         };
-        if vf.pts_ns <= last_pts {
+        if input.pts_ns() <= last_pts {
             continue;
         }
-        last_pts = vf.pts_ns;
+        last_pts = input.pts_ns();
+        let (width, height) = input.size();
+        if encoder
+            .as_ref()
+            .is_some_and(|e| e.is_gpu() != input.is_gpu())
+        {
+            // The capture changed between DMA-BUF and SHM. The streams of
+            // the two encoders do not fit together.
+            log::info!("video: frame kind changed; encoder opens again");
+            handle.buffer.clear();
+            lock(&handle.streams)[0] = None;
+            encoder = None;
+            last_pts = input.pts_ns();
+        }
         if encoder.is_none() {
-            match Encoder::open(candidates, vf.width, vf.height, fps) {
+            let opened = match &input {
+                Input::Cpu(_) => Encoder::open(candidates, width, height, fps),
+                Input::Gpu(g) => Encoder::open_gpu(candidates, g, fps),
+            };
+            match opened {
                 Ok(e) => {
                     log::info!(
-                        "video: {} {}x{} @ {fps}",
+                        "video: {} {width}x{height} @ {fps}{}",
                         e.candidate().encoder,
-                        vf.width,
-                        vf.height
+                        if e.is_gpu() { " (GPU frames)" } else { "" }
                     );
                     lock(&handle.streams)[0] = Some(e.stream_params().clone());
                     encoder = Some(e);
+                }
+                Err(e) if input.is_gpu() => {
+                    // The encoder cannot take the imported frames. The
+                    // capture goes back to SHM.
+                    log::error!("video: GPU frames: {e}; capture uses SHM");
+                    importer = None;
+                    if let Some(c) = capture {
+                        lock(c).report_dmabuf_failure(None);
+                    }
+                    last_pts = i64::MIN;
+                    continue;
                 }
                 Err(e) => {
                     log::error!("video: {e}");
@@ -402,7 +586,11 @@ fn video_loop(
             }
         }
         let enc = encoder.as_mut().expect("encoder is open");
-        match enc.encode(&vf) {
+        let encoded = match input {
+            Input::Cpu(vf) => enc.encode(&vf),
+            Input::Gpu(g) => enc.encode_gpu(g),
+        };
+        match encoded {
             Ok(packets) => packets.into_iter().for_each(|p| handle.buffer.push(p)),
             Err(revry_encode::EncodeError::BadFrame(m)) => {
                 // The capture size changed. Old packets do not fit the new
@@ -563,6 +751,22 @@ mod tests {
         pattern_nv12(64, 36, 5, &mut b);
         assert_eq!(a.len(), 64 * 36 * 3 / 2);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn only_a_rejected_buffer_drops_the_modifier() {
+        assert_eq!(import_action(true, 1), ImportAction::DropModifier);
+        // A transient failure keeps the modifier ...
+        assert_eq!(import_action(false, 1), ImportAction::Skip);
+        assert_eq!(
+            import_action(false, TRANSIENT_FAILURES - 1),
+            ImportAction::Skip
+        );
+        // ... until it repeats so often that the importer is broken.
+        assert_eq!(
+            import_action(false, TRANSIENT_FAILURES),
+            ImportAction::DropAll
+        );
     }
 
     #[test]

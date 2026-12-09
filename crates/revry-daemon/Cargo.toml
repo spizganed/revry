@@ -11,6 +11,10 @@ description = "Revry background daemon."
 name = "revry-daemon"
 path = "src/main.rs"
 
+[features]
+# Test builds only (see `revry-encode`).
+test-reject = ["revry-encode/test-reject"]
+
 [dependencies]
 revry-core.workspace = true
 revry-capture.workspace = true

@@ -2,8 +2,10 @@
 //!
 //! Linux backends:
 //! - Wayland: xdg-desktop-portal ScreenCast and a PipeWire stream. The
-//!   stream offers DMA-BUF and SHM (MemFd/MemPtr) formats and falls back to
-//!   SHM when DMA-BUF is not usable. See [`diagnostics::select_path`].
+//!   stream offers DMA-BUF formats with the modifiers that the consumer can
+//!   import ([`DmaBufFormats`]), and SHM (MemFd/MemPtr) formats. When an
+//!   import fails, the consumer reports the modifier and the stream
+//!   negotiates again without it. See [`diagnostics::select_path`].
 //! - X11: MIT-SHM `ShmGetImage` of the root window.
 //!
 //! Frames go to the consumer over a `crossbeam_channel` sender. Use a
@@ -16,6 +18,7 @@
 
 pub mod backend;
 pub mod diagnostics;
+pub mod formats;
 pub mod frame;
 #[cfg(target_os = "linux")]
 pub mod pw_params;
@@ -27,7 +30,8 @@ pub mod wayland;
 pub mod x11;
 
 pub use diagnostics::{BackendKind, Diagnostics};
-pub use frame::{CapturedFrame, FrameData};
+pub use formats::DmaBufFormats;
+pub use frame::{BufferHold, CapturedFrame, FrameData};
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -168,11 +172,22 @@ impl CaptureSource {
         }
     }
 
-    /// The consumer calls this when it cannot import a DMA-BUF frame. The
-    /// Wayland stream then renegotiates to SHM. X11 ignores it.
-    pub fn report_dmabuf_import_failure(&self) {
+    /// Sets the DMA-BUF formats and modifiers that the consumer can import.
+    /// Call before `start`. Without it the Wayland stream is SHM only. X11
+    /// ignores it.
+    pub fn set_dmabuf_formats(&mut self, formats: DmaBufFormats) {
         if let Self::Wayland(c) = self {
-            c.report_dmabuf_import_failure();
+            c.set_dmabuf_formats(formats);
+        }
+    }
+
+    /// The consumer calls this when it cannot import a DMA-BUF frame with
+    /// `modifier` (`None`: with any modifier). The Wayland stream removes
+    /// the modifier and negotiates again; with no modifier left it is SHM
+    /// only. X11 ignores it.
+    pub fn report_dmabuf_failure(&self, modifier: Option<u64>) {
+        if let Self::Wayland(c) = self {
+            c.report_dmabuf_failure(modifier);
         }
     }
 }

@@ -9,6 +9,7 @@ use ffmpeg_next as ff;
 
 use crate::backend::{Backend, Candidate, Codec, EncoderOptions};
 use crate::frame::{EncodedPacket, PixelFormat, TIME_BASE_DEN, VideoFrame};
+use crate::gpu::{self, BufRef, GpuFrame};
 use crate::{EncodeError, StreamParams, init};
 
 /// The swscale context holds a raw pointer, so FFmpeg-next does not mark it `Send`.
@@ -35,16 +36,18 @@ pub struct Encoder {
     /// AV1 without a sequence header in the extradata. The first packet
     /// sets the crop, so `stream_params` is final after the first packet.
     crop_pending: bool,
+    /// VA-API frames context: CPU frames go up to the GPU before encode.
+    upload: Option<BufRef>,
+    /// The encoder takes GPU frames (`encode_gpu`), not CPU frames.
+    gpu: bool,
 }
 
-/// Pixel format the encoder receives.
+/// Pixel format of the CPU frames for the encoder. VA-API gets them
+/// uploaded into NV12 surfaces.
 fn encoder_input(backend: Backend) -> Pixel {
     match backend {
         // libx265 has no NV12 input. YUV420P works for both software encoders.
         Backend::Software => Pixel::YUV420P,
-        // VA-API needs a hardware frames context with `Pixel::VAAPI` frames.
-        // That comes with the DMA-BUF path. Until then a VA-API open fails
-        // and `Encoder::open` moves to the next candidate.
         Backend::Nvenc | Backend::Vaapi => Pixel::NV12,
     }
 }
@@ -56,12 +59,15 @@ fn to_pixel(f: PixelFormat) -> Pixel {
     }
 }
 
+/// Opens one encoder. With `hw`, the encoder takes hardware frames of
+/// that frames context and pixel format.
 fn open_one(
     c: &Candidate,
     options: &EncoderOptions,
     width: u32,
     height: u32,
     fps: u32,
+    hw: Option<(&BufRef, Pixel)>,
 ) -> Result<encoder::Video, ff::Error> {
     let codec = encoder::find_by_name(c.encoder).ok_or(ff::Error::EncoderNotFound)?;
     let mut enc = codec::context::Context::new_with_codec(codec)
@@ -69,7 +75,18 @@ fn open_one(
         .video()?;
     enc.set_width(width);
     enc.set_height(height);
-    enc.set_format(encoder_input(c.backend));
+    match hw {
+        Some((frames, pixel)) => {
+            enc.set_format(pixel);
+            let r = frames
+                .new_ref()
+                .map_err(|_| ff::Error::from(ff::ffi::AVERROR(ff::ffi::ENOMEM)))?;
+            // SAFETY: the context is valid and not open. It takes
+            // ownership of the new reference and frees it on close.
+            unsafe { (*enc.as_mut_ptr()).hw_frames_ctx = r.into_raw() };
+        }
+        None => enc.set_format(encoder_input(c.backend)),
+    }
     enc.set_time_base(Rational(1, TIME_BASE_DEN));
     enc.set_frame_rate(Some(Rational(fps as i32, 1)));
     // SPS/PPS go to extradata. Matroska and MP4 need them there.
@@ -134,14 +151,61 @@ impl Encoder {
         height: u32,
         fps: u32,
     ) -> Result<Self, EncodeError> {
+        Self::open_inner(candidates, width, height, fps, None)
+    }
+
+    /// Opens the first candidate of the backend of `first` that works. The
+    /// encoder takes GPU frames of the same hardware frames context
+    /// (`encode_gpu`).
+    pub fn open_gpu(
+        candidates: &[Candidate],
+        first: &GpuFrame,
+        fps: u32,
+    ) -> Result<Self, EncodeError> {
+        let frames = gpu::frames_of(&first.frame)
+            .ok_or_else(|| EncodeError::BadFrame("GPU frame without frames context".into()))?;
+        let own: Vec<Candidate> = candidates
+            .iter()
+            .filter(|c| c.backend == first.backend)
+            .cloned()
+            .collect();
+        let pixel = first.frame.format();
+        Self::open_inner(
+            &own,
+            first.width(),
+            first.height(),
+            fps,
+            Some((&frames, pixel)),
+        )
+    }
+
+    fn open_inner(
+        candidates: &[Candidate],
+        width: u32,
+        height: u32,
+        fps: u32,
+        gpu_input: Option<(&BufRef, Pixel)>,
+    ) -> Result<Self, EncodeError> {
         init()?;
         if width == 0 || height == 0 || fps == 0 {
             return Err(EncodeError::BadFrame("zero width, height or fps".into()));
         }
         let mut attempts = Vec::new();
         for c in candidates {
+            // CPU frames for VA-API go through an upload frames context.
+            let upload = match (gpu_input, c.backend) {
+                (None, Backend::Vaapi) => match gpu::vaapi_upload_frames(width, height) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        attempts.push(format!("{}: {e}", c.encoder));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            let hw = gpu_input.or(upload.as_ref().map(|f| (f, Pixel::VAAPI)));
             for options in &c.option_sets {
-                match open_one(c, options, width, height, fps) {
+                match open_one(c, options, width, height, fps, hw) {
                     Ok(enc) => {
                         let mut params = StreamParams {
                             parameters: codec::Parameters::from(&enc),
@@ -171,6 +235,8 @@ impl Encoder {
                             scaler: None,
                             params,
                             crop_pending,
+                            upload,
+                            gpu: gpu_input.is_some(),
                         });
                     }
                     Err(e) => attempts.push(format!("{} {:?}: {e}", c.encoder, options)),
@@ -178,6 +244,11 @@ impl Encoder {
             }
         }
         Err(EncodeError::NoEncoder(attempts))
+    }
+
+    /// `true` if the encoder takes GPU frames (`encode_gpu`).
+    pub fn is_gpu(&self) -> bool {
+        self.gpu
     }
 
     /// The candidate that opened.
@@ -195,8 +266,45 @@ impl Encoder {
         &self.params
     }
 
+    /// Encode one GPU frame. Returns the packets the encoder has ready.
+    pub fn encode_gpu(&mut self, mut f: GpuFrame) -> Result<Vec<EncodedPacket>, EncodeError> {
+        if !self.gpu {
+            return Err(EncodeError::BadFrame("the encoder takes CPU frames".into()));
+        }
+        if f.width() != self.width || f.height() != self.height {
+            return Err(EncodeError::BadFrame(format!(
+                "frame {}x{} does not match encoder {}x{}",
+                f.width(),
+                f.height(),
+                self.width,
+                self.height
+            )));
+        }
+        // The encoder is bound to the frames context that it opened with.
+        // An importer that builds a new context (VA-API, after a change of
+        // the source format) needs a new encoder.
+        // SAFETY: both pointers come from valid contexts and are only
+        // compared, not dereferenced beyond the `data` field read.
+        let same_frames = unsafe {
+            let enc_ctx = (*self.enc.as_ptr()).hw_frames_ctx;
+            let frame_ctx = (*f.frame.as_ptr()).hw_frames_ctx;
+            !enc_ctx.is_null() && !frame_ctx.is_null() && (*enc_ctx).data == (*frame_ctx).data
+        };
+        if !same_frames {
+            return Err(EncodeError::BadFrame(
+                "the frames context of the GPU frame changed".into(),
+            ));
+        }
+        f.frame.set_pts(Some(f.pts_ns / 1000));
+        self.enc.send_frame(&f.frame)?;
+        self.drain()
+    }
+
     /// Encode one frame. Returns the packets the encoder has ready.
     pub fn encode(&mut self, f: &VideoFrame<'_>) -> Result<Vec<EncodedPacket>, EncodeError> {
+        if self.gpu {
+            return Err(EncodeError::BadFrame("the encoder takes GPU frames".into()));
+        }
         if f.width != self.width || f.height != self.height {
             return Err(EncodeError::BadFrame(format!(
                 "frame {}x{} does not match encoder {}x{}",
@@ -226,6 +334,9 @@ impl Encoder {
             scaler.ctx.run(&src, &mut dst)?;
             dst
         };
+        if let Some(frames) = &self.upload {
+            out = gpu::upload(frames, &out).map_err(|e| EncodeError::Hw(e.msg))?;
+        }
         out.set_pts(Some(f.pts_ns / 1000));
         self.enc.send_frame(&out)?;
         self.drain()
@@ -345,7 +456,7 @@ mod tests {
         } else {
             vec![("cpu-used", "8".into())]
         };
-        let mut enc = open_one(&c, &opts, w, h, 30).unwrap();
+        let mut enc = open_one(&c, &opts, w, h, 30, None).unwrap();
         let par = codec::Parameters::from(&enc);
         let extra = extradata(&par).to_vec();
         let mut f = frame::Video::new(Pixel::YUV420P, w, h);

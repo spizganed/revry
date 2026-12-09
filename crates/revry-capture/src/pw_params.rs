@@ -8,21 +8,16 @@ use spa::pod::serialize::PodSerializer;
 use spa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes};
 
-use crate::frame::drm;
+use crate::formats::{DmaBufFormats, OFFERED_FOURCCS};
 
-/// Formats Revry offers, best first. All are packed 32-bit RGB.
+/// Formats Revry offers, best first. All are packed 32-bit RGB. Item `i`
+/// is the SPA name of `OFFERED_FOURCCS[i]`.
 pub const OFFERED_FORMATS: [VideoFormat; 4] = [
     VideoFormat::BGRx,
     VideoFormat::BGRA,
     VideoFormat::RGBx,
     VideoFormat::RGBA,
 ];
-
-/// Modifiers Revry offers for DMA-BUF. Revry has no EGL context to query
-/// driver modifiers, so it offers LINEAR (CPU-mappable) first. It also
-/// offers `DRM_FORMAT_MOD_INVALID` so that an implicit-modifier producer
-/// still negotiates and the diagnostics show it.
-pub const OFFERED_MODIFIERS: [u64; 2] = [drm::MOD_LINEAR, drm::MOD_INVALID];
 
 fn id_choice(values: &[u32]) -> Value {
     Value::Choice(ChoiceValue::Id(Choice(
@@ -34,10 +29,18 @@ fn id_choice(values: &[u32]) -> Value {
     )))
 }
 
-/// One EnumFormat object. With `modifiers`, the format asks for DMA-BUF
-/// (the modifier property is mandatory). Without, it is an SHM format.
-pub fn enum_format(modifiers: Option<&[u64]>) -> Object {
-    let formats: Vec<u32> = OFFERED_FORMATS.iter().map(|f| f.as_raw()).collect();
+/// One EnumFormat object.
+///
+/// With `modifiers`, the object asks for DMA-BUF in `formats[0]` only: the
+/// modifier property is mandatory and its choice is not fixated by
+/// PipeWire (`DONT_FIXATE`), so the producer selects the modifier that it
+/// can allocate. Without `modifiers`, it is an SHM object for all `formats`.
+pub fn enum_format(formats: &[VideoFormat], modifiers: Option<&[u64]>) -> Object {
+    let raw: Vec<u32> = formats.iter().map(|f| f.as_raw()).collect();
+    let format_value = match modifiers {
+        Some(_) => Value::Id(Id(raw[0])),
+        None => id_choice(&raw),
+    };
     let mut properties = vec![
         Property::new(
             FormatProperties::MediaType.as_raw(),
@@ -47,7 +50,7 @@ pub fn enum_format(modifiers: Option<&[u64]>) -> Object {
             FormatProperties::MediaSubtype.as_raw(),
             Value::Id(Id(MediaSubtype::Raw.as_raw())),
         ),
-        Property::new(FormatProperties::VideoFormat.as_raw(), id_choice(&formats)),
+        Property::new(FormatProperties::VideoFormat.as_raw(), format_value),
         Property::new(
             FormatProperties::VideoSize.as_raw(),
             Value::Choice(ChoiceValue::Rectangle(Choice(
@@ -87,7 +90,7 @@ pub fn enum_format(modifiers: Option<&[u64]>) -> Object {
         let longs: Vec<i64> = mods.iter().map(|&m| m as i64).collect();
         properties.push(Property {
             key: FormatProperties::VideoModifier.as_raw(),
-            flags: PropertyFlags::MANDATORY,
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
             value: Value::Choice(ChoiceValue::Long(Choice(
                 ChoiceFlags::empty(),
                 ChoiceEnum::Enum {
@@ -154,21 +157,19 @@ pub fn serialize(obj: Object) -> Vec<u8> {
         .into_inner()
 }
 
-/// EnumFormat params for the first connect: DMA-BUF first, SHM second.
-pub fn initial_formats() -> Vec<Vec<u8>> {
-    vec![
-        serialize(enum_format(Some(&OFFERED_MODIFIERS))),
-        serialize(enum_format(None)),
-    ]
-}
-
-/// EnumFormat params for the SHM fallback: SHM first. DMA-BUF stays second
-/// so that a DMA-BUF-only producer still negotiates.
-pub fn shm_first_formats() -> Vec<Vec<u8>> {
-    vec![
-        serialize(enum_format(None)),
-        serialize(enum_format(Some(&OFFERED_MODIFIERS))),
-    ]
+/// All EnumFormat params, best first: one DMA-BUF object for each format
+/// that has modifiers in `dmabuf`, then one SHM object for all formats.
+/// An empty `dmabuf` gives the SHM object only.
+pub fn enum_formats(dmabuf: &DmaBufFormats) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (format, fourcc) in OFFERED_FORMATS.iter().zip(OFFERED_FOURCCS) {
+        let mods = dmabuf.modifiers(fourcc);
+        if !mods.is_empty() {
+            out.push(serialize(enum_format(&[*format], Some(mods))));
+        }
+    }
+    out.push(serialize(enum_format(&OFFERED_FORMATS, None)));
+    out
 }
 
 #[cfg(test)]
@@ -185,34 +186,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dmabuf_format_has_mandatory_modifier() {
-        let o = roundtrip(&serialize(enum_format(Some(&OFFERED_MODIFIERS))));
-        let m = o
-            .properties
+    fn modifier_prop(o: &Object) -> Option<&Property> {
+        o.properties
             .iter()
             .find(|p| p.key == FormatProperties::VideoModifier.as_raw())
-            .expect("modifier property");
+    }
+
+    #[test]
+    fn dmabuf_format_has_mandatory_modifier() {
+        let o = roundtrip(&serialize(enum_format(&[VideoFormat::BGRx], Some(&[0, 5]))));
+        let m = modifier_prop(&o).expect("modifier property");
         assert!(m.flags.contains(PropertyFlags::MANDATORY));
+        assert!(m.flags.contains(PropertyFlags::DONT_FIXATE));
+        match &m.value {
+            Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::Enum { alternatives, .. }))) => {
+                assert_eq!(alternatives, &[0, 5]);
+            }
+            other => panic!("not an enum: {other:?}"),
+        }
     }
 
     #[test]
     fn shm_format_has_no_modifier() {
-        let o = roundtrip(&serialize(enum_format(None)));
-        assert!(
-            o.properties
-                .iter()
-                .all(|p| p.key != FormatProperties::VideoModifier.as_raw())
-        );
+        let o = roundtrip(&serialize(enum_format(&OFFERED_FORMATS, None)));
+        assert!(modifier_prop(&o).is_none());
         assert_eq!(o.id, ParamType::EnumFormat.as_raw());
     }
 
     #[test]
-    fn format_order() {
-        let first = roundtrip(&initial_formats()[0]);
-        assert!(first.properties.len() > roundtrip(&initial_formats()[1]).properties.len());
-        let first = roundtrip(&shm_first_formats()[0]);
-        assert!(first.properties.len() < roundtrip(&shm_first_formats()[1]).properties.len());
+    fn enum_formats_puts_dmabuf_first_and_shm_last() {
+        let only_shm = enum_formats(&DmaBufFormats::default());
+        assert_eq!(only_shm.len(), 1);
+        assert!(modifier_prop(&roundtrip(&only_shm[0])).is_none());
+
+        let mut dmabuf = DmaBufFormats::query(|f| {
+            if f == crate::frame::drm::XRGB8888 {
+                vec![1, 2]
+            } else if f == crate::frame::drm::XBGR8888 {
+                vec![1]
+            } else {
+                Vec::new()
+            }
+        });
+        let all = enum_formats(&dmabuf);
+        assert_eq!(all.len(), 3);
+        assert!(modifier_prop(&roundtrip(&all[0])).is_some());
+        assert!(modifier_prop(&roundtrip(&all[1])).is_some());
+        assert!(modifier_prop(&roundtrip(&all[2])).is_none());
+
+        // An import failure of modifier 1 leaves one DMA-BUF format.
+        dmabuf.remove(1);
+        assert_eq!(enum_formats(&dmabuf).len(), 2);
     }
 
     #[test]

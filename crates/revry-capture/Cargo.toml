@@ -20,3 +20,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# The probe example imports DMA-BUF frames like the daemon does.
+revry-core.workspace = true
+revry-encode.workspace = true

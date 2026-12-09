@@ -84,7 +84,29 @@ pub enum FrameData {
         strides: Vec<u32>,
         /// DRM format modifier of the buffer.
         modifier: u64,
+        /// The producer buffer. It goes back to the producer when the frame
+        /// drops. Drop the frame only after the GPU read of the buffer is
+        /// complete.
+        hold: Option<BufferHold>,
     },
+}
+
+/// Keeps a producer buffer out of the producer pool. The producer does not
+/// write into the buffer while this value lives. When the value drops, the
+/// buffer goes back to the producer.
+pub struct BufferHold(#[allow(dead_code)] Box<dyn Send>);
+
+impl BufferHold {
+    /// `inner` gives the buffer back in its `Drop`.
+    pub fn new(inner: Box<dyn Send>) -> Self {
+        Self(inner)
+    }
+}
+
+impl std::fmt::Debug for BufferHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BufferHold")
+    }
 }
 
 /// One captured video frame.

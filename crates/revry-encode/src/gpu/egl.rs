@@ -1,0 +1,674 @@
+//! EGL and GL through `dlopen`: the EGL device of a GPU, the DMA-BUF
+//! modifier query, the DMA-BUF import as an EGLImage, and a GL blit of
+//! that image into a texture that CUDA can map.
+//!
+//! All unsafe EGL and GL calls of the importers are in this module.
+
+// The `load!(proc ..)` macro casts a proc address to the type of the field
+// that receives it. The field has the type, so a turbofish adds nothing.
+#![allow(clippy::missing_transmute_annotations)]
+
+use std::ffi::{CStr, c_char, c_void};
+use std::path::Path;
+
+use libloading::Library;
+
+use super::{DmaBuf, ImportError, err};
+
+type EGLDisplay = *mut c_void;
+type EGLDeviceEXT = *mut c_void;
+type EGLContext = *mut c_void;
+type EGLImage = *mut c_void;
+type EGLint = i32;
+type EGLBoolean = u32;
+type EGLenum = u32;
+type EGLAttrib = isize;
+
+const EGL_NONE: EGLint = 0x3038;
+const EGL_EXTENSIONS: EGLint = 0x3055;
+const EGL_OPENGL_API: EGLenum = 0x30A2;
+const EGL_PLATFORM_DEVICE_EXT: EGLenum = 0x313F;
+const EGL_CUDA_DEVICE_NV: EGLint = 0x323A;
+const EGL_DRM_RENDER_NODE_FILE_EXT: EGLint = 0x3377;
+const EGL_LINUX_DMA_BUF_EXT: EGLenum = 0x3270;
+const EGL_WIDTH: EGLAttrib = 0x3057;
+const EGL_HEIGHT: EGLAttrib = 0x3056;
+const EGL_LINUX_DRM_FOURCC_EXT: EGLAttrib = 0x3271;
+const EGL_IMAGE_PRESERVED_KHR: EGLAttrib = 0x30D2;
+/// FD, OFFSET, PITCH, MODIFIER_LO, MODIFIER_HI for planes 0 to 3.
+const PLANE_ATTRIBS: [[EGLAttrib; 5]; 4] = [
+    [0x3272, 0x3273, 0x3274, 0x3443, 0x3444],
+    [0x3275, 0x3276, 0x3277, 0x3445, 0x3446],
+    [0x3278, 0x3279, 0x327A, 0x3447, 0x3448],
+    [0x3440, 0x3441, 0x3442, 0x3449, 0x344A],
+];
+
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_NEAREST: i32 = 0x2600;
+const GL_RGBA8: i32 = 0x8058;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
+const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+
+/// Copies a function pointer out of `lib`, or out of `eglGetProcAddress`.
+macro_rules! load {
+    ($lib:expr, $name:literal) => {
+        // SAFETY: the symbol has the C type of the field that receives it
+        // (from the EGL headers). The library stays loaded in `Egl`.
+        *unsafe { $lib.get(concat!($name, "\0").as_bytes()) }
+            .map_err(|e| ImportError::new(format!("{}: {e}", $name)))?
+    };
+    (proc $gpa:expr, $name:literal) => {{
+        // SAFETY: `eglGetProcAddress` takes a NUL-terminated name.
+        let p = unsafe { $gpa(concat!($name, "\0").as_ptr().cast()) };
+        if p.is_null() {
+            return err(concat!("no ", $name));
+        }
+        // SAFETY: a non-null result is the function with the C type of the
+        // field that receives it.
+        unsafe { std::mem::transmute::<*mut c_void, _>(p) }
+    }};
+}
+
+/// EGL functions.
+struct Egl {
+    _lib: Library,
+    get_error: unsafe extern "C" fn() -> EGLint,
+    initialize: unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean,
+    terminate: unsafe extern "C" fn(EGLDisplay) -> EGLBoolean,
+    query_string: unsafe extern "C" fn(EGLDisplay, EGLint) -> *const c_char,
+    bind_api: unsafe extern "C" fn(EGLenum) -> EGLBoolean,
+    create_context:
+        unsafe extern "C" fn(EGLDisplay, *mut c_void, EGLContext, *const EGLint) -> EGLContext,
+    destroy_context: unsafe extern "C" fn(EGLDisplay, EGLContext) -> EGLBoolean,
+    make_current:
+        unsafe extern "C" fn(EGLDisplay, *mut c_void, *mut c_void, EGLContext) -> EGLBoolean,
+    create_image: unsafe extern "C" fn(
+        EGLDisplay,
+        EGLContext,
+        EGLenum,
+        *mut c_void,
+        *const EGLAttrib,
+    ) -> EGLImage,
+    destroy_image: unsafe extern "C" fn(EGLDisplay, EGLImage) -> EGLBoolean,
+    get_proc_address: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    query_devices: unsafe extern "C" fn(EGLint, *mut EGLDeviceEXT, *mut EGLint) -> EGLBoolean,
+    query_device_string: unsafe extern "C" fn(EGLDeviceEXT, EGLint) -> *const c_char,
+    query_device_attrib: unsafe extern "C" fn(EGLDeviceEXT, EGLint, *mut EGLAttrib) -> EGLBoolean,
+    get_platform_display: unsafe extern "C" fn(EGLenum, *mut c_void, *const EGLint) -> EGLDisplay,
+    query_modifiers: unsafe extern "C" fn(
+        EGLDisplay,
+        EGLint,
+        EGLint,
+        *mut u64,
+        *mut EGLBoolean,
+        *mut EGLint,
+    ) -> EGLBoolean,
+}
+
+impl Egl {
+    fn load() -> Result<Self, ImportError> {
+        // SAFETY: libEGL runs no unsafe init code that depends on us.
+        let lib = unsafe { Library::new("libEGL.so.1") }
+            .map_err(|e| ImportError::new(format!("libEGL.so.1: {e}")))?;
+        let gpa: unsafe extern "C" fn(*const c_char) -> *mut c_void =
+            load!(lib, "eglGetProcAddress");
+        Ok(Self {
+            get_error: load!(lib, "eglGetError"),
+            initialize: load!(lib, "eglInitialize"),
+            terminate: load!(lib, "eglTerminate"),
+            query_string: load!(lib, "eglQueryString"),
+            bind_api: load!(lib, "eglBindAPI"),
+            create_context: load!(lib, "eglCreateContext"),
+            destroy_context: load!(lib, "eglDestroyContext"),
+            make_current: load!(lib, "eglMakeCurrent"),
+            create_image: load!(lib, "eglCreateImage"),
+            destroy_image: load!(lib, "eglDestroyImage"),
+            get_proc_address: gpa,
+            query_devices: load!(proc gpa, "eglQueryDevicesEXT"),
+            query_device_string: load!(proc gpa, "eglQueryDeviceStringEXT"),
+            query_device_attrib: load!(proc gpa, "eglQueryDeviceAttribEXT"),
+            get_platform_display: load!(proc gpa, "eglGetPlatformDisplayEXT"),
+            query_modifiers: load!(proc gpa, "eglQueryDmaBufModifiersEXT"),
+            _lib: lib,
+        })
+    }
+
+    fn error(&self, what: &str) -> ImportError {
+        // SAFETY: eglGetError has no preconditions.
+        ImportError::new(format!("{what}: EGL error {:#x}", unsafe {
+            (self.get_error)()
+        }))
+    }
+}
+
+/// Reads a C string that EGL owns. Null gives "".
+fn egl_str(p: *const c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: EGL returns NUL-terminated static strings.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+/// Which EGL device to open.
+pub(super) enum DeviceMatch<'a> {
+    /// The first NVIDIA device (`EGL_NV_device_cuda`).
+    Cuda,
+    /// The device of this render node.
+    RenderNode(&'a Path),
+}
+
+/// An initialized EGL display on one GPU device.
+pub(super) struct Display {
+    egl: Egl,
+    dpy: EGLDisplay,
+    /// CUDA device ordinal of the display (NVIDIA only).
+    pub(super) cuda_device: Option<i32>,
+}
+
+// SAFETY: an EGL display handle has no thread affinity. The owner uses it
+// from one thread at a time.
+unsafe impl Send for Display {}
+
+impl Display {
+    pub(super) fn open(which: DeviceMatch<'_>) -> Result<Self, ImportError> {
+        let egl = Egl::load()?;
+        let mut devices = [std::ptr::null_mut(); 16];
+        let mut n = 0;
+        // SAFETY: the array has room for 16 devices; `n` is a valid out
+        // pointer.
+        if unsafe { (egl.query_devices)(16, devices.as_mut_ptr(), &mut n) } == 0 {
+            return Err(egl.error("eglQueryDevicesEXT"));
+        }
+        let mut found = None;
+        for &dev in &devices[..n.clamp(0, 16) as usize] {
+            // SAFETY: `dev` comes from eglQueryDevicesEXT.
+            let exts = egl_str(unsafe { (egl.query_device_string)(dev, EGL_EXTENSIONS) });
+            let ok = match &which {
+                DeviceMatch::Cuda => exts.contains("EGL_NV_device_cuda"),
+                DeviceMatch::RenderNode(node) => {
+                    exts.contains("EGL_EXT_device_drm_render_node")
+                        && egl_str(unsafe {
+                            // SAFETY: as above.
+                            (egl.query_device_string)(dev, EGL_DRM_RENDER_NODE_FILE_EXT)
+                        }) == node.to_string_lossy()
+                }
+            };
+            if ok {
+                found = Some(dev);
+                break;
+            }
+        }
+        let dev = found.ok_or_else(|| ImportError::new("no matching EGL device"))?;
+        let cuda_device = match which {
+            DeviceMatch::Cuda => {
+                let mut v: EGLAttrib = 0;
+                // SAFETY: `dev` is a valid device; `v` is a valid out pointer.
+                (unsafe { (egl.query_device_attrib)(dev, EGL_CUDA_DEVICE_NV, &mut v) } != 0)
+                    .then_some(v as i32)
+            }
+            DeviceMatch::RenderNode(_) => None,
+        };
+        // SAFETY: `dev` is a valid device for EGL_PLATFORM_DEVICE_EXT. The
+        // attribute list is empty (null).
+        let dpy =
+            unsafe { (egl.get_platform_display)(EGL_PLATFORM_DEVICE_EXT, dev, std::ptr::null()) };
+        if dpy.is_null() {
+            return Err(egl.error("eglGetPlatformDisplayEXT"));
+        }
+        let (mut major, mut minor) = (0, 0);
+        // SAFETY: `dpy` is a valid display; the version pointers are valid.
+        if unsafe { (egl.initialize)(dpy, &mut major, &mut minor) } == 0 {
+            return Err(egl.error("eglInitialize"));
+        }
+        let d = Self {
+            egl,
+            dpy,
+            cuda_device,
+        };
+        // SAFETY: `dpy` is initialized.
+        let exts = egl_str(unsafe { (d.egl.query_string)(d.dpy, EGL_EXTENSIONS) });
+        for need in [
+            "EGL_EXT_image_dma_buf_import",
+            "EGL_EXT_image_dma_buf_import_modifiers",
+        ] {
+            if !exts.split(' ').any(|e| e == need) {
+                return err(format!("EGL display has no {need}"));
+            }
+        }
+        Ok(d)
+    }
+
+    /// The modifiers for `fourcc` that import into a plain 2D texture
+    /// (`external_only` is false), in driver order.
+    pub(super) fn modifiers(&self, fourcc: u32) -> Vec<u64> {
+        let q = self.egl.query_modifiers;
+        let mut n = 0;
+        // SAFETY: a null list with max 0 asks for the count only.
+        let ok = unsafe {
+            q(
+                self.dpy,
+                fourcc as EGLint,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut n,
+            )
+        };
+        if ok == 0 || n <= 0 {
+            return Vec::new();
+        }
+        let mut mods = vec![0u64; n as usize];
+        let mut external = vec![0 as EGLBoolean; n as usize];
+        // SAFETY: both arrays have room for `n` values.
+        let ok = unsafe {
+            q(
+                self.dpy,
+                fourcc as EGLint,
+                n,
+                mods.as_mut_ptr(),
+                external.as_mut_ptr(),
+                &mut n,
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        mods.truncate(n.max(0) as usize);
+        mods.into_iter()
+            .zip(external)
+            .filter(|(_, ext)| *ext == 0)
+            .map(|(m, _)| m)
+            .collect()
+    }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        // SAFETY: `dpy` is initialized and no context of it is current
+        // (the `Gl` that owns the context drops first).
+        unsafe { (self.egl.terminate)(self.dpy) };
+    }
+}
+
+/// The attribute list for `eglCreateImage` of a DMA-BUF.
+pub(super) fn image_attribs(buf: &DmaBuf<'_>) -> Vec<EGLAttrib> {
+    use std::os::fd::AsRawFd;
+    let mut a = vec![
+        EGL_WIDTH,
+        buf.width as EGLAttrib,
+        EGL_HEIGHT,
+        buf.height as EGLAttrib,
+        EGL_LINUX_DRM_FOURCC_EXT,
+        buf.fourcc as EGLAttrib,
+        EGL_IMAGE_PRESERVED_KHR,
+        1,
+    ];
+    for (p, keys) in buf.planes.iter().zip(PLANE_ATTRIBS) {
+        a.extend_from_slice(&[
+            keys[0],
+            p.fd.as_raw_fd() as EGLAttrib,
+            keys[1],
+            p.offset as EGLAttrib,
+            keys[2],
+            p.pitch as EGLAttrib,
+            keys[3],
+            (buf.modifier & 0xffff_ffff) as EGLAttrib,
+            keys[4],
+            (buf.modifier >> 32) as EGLAttrib,
+        ]);
+    }
+    a.push(EGL_NONE as EGLAttrib);
+    a
+}
+
+/// GL functions.
+struct GlFns {
+    gen_textures: unsafe extern "C" fn(i32, *mut u32),
+    delete_textures: unsafe extern "C" fn(i32, *const u32),
+    bind_texture: unsafe extern "C" fn(u32, u32),
+    tex_parameteri: unsafe extern "C" fn(u32, u32, i32),
+    tex_image_2d: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    gen_framebuffers: unsafe extern "C" fn(i32, *mut u32),
+    delete_framebuffers: unsafe extern "C" fn(i32, *const u32),
+    bind_framebuffer: unsafe extern "C" fn(u32, u32),
+    framebuffer_texture_2d: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+    check_framebuffer_status: unsafe extern "C" fn(u32) -> u32,
+    blit_framebuffer: unsafe extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32),
+    get_error: unsafe extern "C" fn() -> u32,
+    image_target_texture: unsafe extern "C" fn(u32, *mut c_void),
+}
+
+/// A surfaceless desktop GL context with a target texture for the blit.
+pub(super) struct Gl {
+    display: Display,
+    ctx: EGLContext,
+    fns: GlFns,
+    /// Source texture (the EGLImage) and target texture.
+    textures: [u32; 2],
+    /// Read and draw framebuffers.
+    fbos: [u32; 2],
+    size: (u32, u32),
+}
+
+// SAFETY: the context is made current on the calling thread at the start
+// of each method (`make_current`). The owner uses it from one thread at a
+// time.
+unsafe impl Send for Gl {}
+
+impl Gl {
+    pub(super) fn new(display: Display) -> Result<Self, ImportError> {
+        let egl = &display.egl;
+        // SAFETY: plain EGL calls on an initialized display. The context
+        // has no config (EGL_KHR_no_config_context) and no attributes.
+        let ctx = unsafe {
+            if (egl.bind_api)(EGL_OPENGL_API) == 0 {
+                return Err(egl.error("eglBindAPI"));
+            }
+            (egl.create_context)(
+                display.dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                [EGL_NONE].as_ptr(),
+            )
+        };
+        if ctx.is_null() {
+            return Err(egl.error("eglCreateContext"));
+        }
+        let gpa = egl.get_proc_address;
+        let load = || -> Result<GlFns, ImportError> {
+            Ok(GlFns {
+                gen_textures: load!(proc gpa, "glGenTextures"),
+                delete_textures: load!(proc gpa, "glDeleteTextures"),
+                bind_texture: load!(proc gpa, "glBindTexture"),
+                tex_parameteri: load!(proc gpa, "glTexParameteri"),
+                tex_image_2d: load!(proc gpa, "glTexImage2D"),
+                gen_framebuffers: load!(proc gpa, "glGenFramebuffers"),
+                delete_framebuffers: load!(proc gpa, "glDeleteFramebuffers"),
+                bind_framebuffer: load!(proc gpa, "glBindFramebuffer"),
+                framebuffer_texture_2d: load!(proc gpa, "glFramebufferTexture2D"),
+                check_framebuffer_status: load!(proc gpa, "glCheckFramebufferStatus"),
+                blit_framebuffer: load!(proc gpa, "glBlitFramebuffer"),
+                get_error: load!(proc gpa, "glGetError"),
+                image_target_texture: load!(proc gpa, "glEGLImageTargetTexture2DOES"),
+            })
+        };
+        let fns = match load() {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: `ctx` is a context of `dpy` that is not current.
+                unsafe { (egl.destroy_context)(display.dpy, ctx) };
+                return Err(e);
+            }
+        };
+        let mut gl = Self {
+            display,
+            ctx,
+            fns,
+            textures: [0; 2],
+            fbos: [0; 2],
+            size: (0, 0),
+        };
+        gl.make_current()?;
+        // SAFETY: the context is current; the arrays have room for 2 names.
+        unsafe {
+            (gl.fns.gen_textures)(2, gl.textures.as_mut_ptr());
+            (gl.fns.gen_framebuffers)(2, gl.fbos.as_mut_ptr());
+        }
+        // The owner can move the importer to another thread. A context can
+        // be current on one thread only, so release it here.
+        gl.release_current();
+        Ok(gl)
+    }
+
+    pub(super) fn display(&self) -> &Display {
+        &self.display
+    }
+
+    /// Binds the desktop GL API. The binding is per thread, and
+    /// `eglMakeCurrent` acts on the context of the bound API.
+    fn bind_api(&self) -> Result<(), ImportError> {
+        let egl = &self.display.egl;
+        // SAFETY: eglBindAPI has no pointer arguments.
+        if unsafe { (egl.bind_api)(EGL_OPENGL_API) } == 0 {
+            return Err(egl.error("eglBindAPI"));
+        }
+        Ok(())
+    }
+
+    /// The size of the target texture.
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub(super) fn make_current(&self) -> Result<(), ImportError> {
+        self.bind_api()?;
+        let egl = &self.display.egl;
+        // SAFETY: surfaceless make current (EGL_KHR_surfaceless_context) of
+        // a valid context.
+        if unsafe {
+            (egl.make_current)(
+                self.display.dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.ctx,
+            )
+        } == 0
+        {
+            return Err(egl.error("eglMakeCurrent"));
+        }
+        Ok(())
+    }
+
+    /// Makes no context current on this thread.
+    fn release_current(&self) {
+        let _ = self.bind_api();
+        let egl = &self.display.egl;
+        // SAFETY: releasing the current context needs no valid context.
+        unsafe {
+            (egl.make_current)(
+                self.display.dpy,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+    }
+
+    /// Makes the target texture `width` x `height` (RGBA8) if its size is
+    /// different. Returns the GL name of the target texture and `true` if
+    /// it is new (the caller registers it with CUDA again).
+    pub(super) fn target(&mut self, width: u32, height: u32) -> Result<(u32, bool), ImportError> {
+        if self.size == (width, height) {
+            return Ok((self.textures[1], false));
+        }
+        self.make_current()?;
+        let f = &self.fns;
+        // SAFETY: the context is current. A new texture name drops the
+        // old storage. No mipmaps: the texture is complete with NEAREST,
+        // which CUDA needs to register it.
+        unsafe {
+            (f.delete_textures)(1, &self.textures[1]);
+            (f.gen_textures)(1, &mut self.textures[1]);
+            (f.bind_texture)(GL_TEXTURE_2D, self.textures[1]);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (f.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                width as i32,
+                height as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            (f.bind_texture)(GL_TEXTURE_2D, 0);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.fbos[1]);
+            (f.framebuffer_texture_2d)(
+                GL_DRAW_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.textures[1],
+                0,
+            );
+            let status = (f.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                return err(format!("target framebuffer status {status:#x}"));
+            }
+            self.gl_error("target texture")?;
+        }
+        self.size = (width, height);
+        Ok((self.textures[1], true))
+    }
+
+    fn gl_error(&self, what: &str) -> Result<(), ImportError> {
+        // SAFETY: the context is current.
+        match unsafe { (self.fns.get_error)() } {
+            0 => Ok(()),
+            e => err(format!("{what}: GL error {e:#x}")),
+        }
+    }
+
+    /// Imports `buf` as an EGLImage and blits it into the target texture.
+    /// Call `target` first with the same size. GL queues the blit; a CUDA
+    /// map of the target waits for it.
+    pub(super) fn blit(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
+        self.make_current()?;
+        let egl = &self.display.egl;
+        let attribs = image_attribs(buf);
+        // SAFETY: `attribs` is an EGL_NONE-terminated list whose fds live
+        // during the call. EGL_LINUX_DMA_BUF_EXT takes no context and no
+        // client buffer.
+        let image = unsafe {
+            (egl.create_image)(
+                self.display.dpy,
+                std::ptr::null_mut(),
+                EGL_LINUX_DMA_BUF_EXT,
+                std::ptr::null_mut(),
+                attribs.as_ptr(),
+            )
+        };
+        if image.is_null() {
+            let e = egl.error("eglCreateImage");
+            return Err(ImportError::rejected(e.msg));
+        }
+        let f = &self.fns;
+        let (w, h) = (buf.width as i32, buf.height as i32);
+        // SAFETY: the context is current, `image` is valid, and the
+        // textures and framebuffers are names of this context.
+        unsafe {
+            (f.bind_texture)(GL_TEXTURE_2D, self.textures[0]);
+            (f.image_target_texture)(GL_TEXTURE_2D, image);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (f.bind_texture)(GL_TEXTURE_2D, 0);
+            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, self.fbos[0]);
+            (f.framebuffer_texture_2d)(
+                GL_READ_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                self.textures[0],
+                0,
+            );
+            let status = (f.check_framebuffer_status)(GL_READ_FRAMEBUFFER);
+            if status == GL_FRAMEBUFFER_COMPLETE {
+                (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.fbos[1]);
+                (f.blit_framebuffer)(
+                    0,
+                    0,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w,
+                    h,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST as u32,
+                );
+                (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            }
+            // Detach the image, so the texture keeps no reference to the
+            // DMA-BUF after this frame.
+            (f.framebuffer_texture_2d)(
+                GL_READ_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                0,
+                0,
+            );
+            (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
+            let r = if status == GL_FRAMEBUFFER_COMPLETE {
+                self.gl_error("DMA-BUF blit")
+            } else {
+                Err(ImportError::rejected(format!(
+                    "DMA-BUF framebuffer status {status:#x}"
+                )))
+            };
+            (egl.destroy_image)(self.display.dpy, image);
+            r
+        }
+    }
+}
+
+impl Drop for Gl {
+    fn drop(&mut self) {
+        if self.make_current().is_ok() {
+            // SAFETY: the context is current; the names belong to it.
+            unsafe {
+                (self.fns.delete_framebuffers)(2, self.fbos.as_ptr());
+                (self.fns.delete_textures)(2, self.textures.as_ptr());
+            }
+        }
+        // The API binding is per thread: bind it here, on the thread that
+        // drops the importer, so the release works.
+        self.release_current();
+        let egl = &self.display.egl;
+        // SAFETY: the context is a context of `dpy` and not current.
+        unsafe { (egl.destroy_context)(self.display.dpy, self.ctx) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::DmaBufPlane;
+    use std::os::fd::{AsFd, AsRawFd};
+
+    #[test]
+    fn image_attribs_per_plane() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = file.as_fd();
+        let plane = |offset| DmaBufPlane {
+            fd,
+            offset,
+            pitch: 7680,
+        };
+        let buf = DmaBuf {
+            width: 1920,
+            height: 1080,
+            fourcc: 0x3432_5258,
+            modifier: 0x0300_0000_0060_6014,
+            planes: vec![plane(0), plane(64)],
+        };
+        let a = image_attribs(&buf);
+        assert_eq!(*a.last().unwrap(), EGL_NONE as EGLAttrib);
+        let find = |k| a[a.iter().position(|&x| x == k).unwrap() + 1];
+        assert_eq!(find(EGL_WIDTH), 1920);
+        assert_eq!(find(PLANE_ATTRIBS[0][0]), fd.as_raw_fd() as EGLAttrib);
+        assert_eq!(find(PLANE_ATTRIBS[1][1]), 64);
+        assert_eq!(find(PLANE_ATTRIBS[1][2]), 7680);
+        assert_eq!(find(PLANE_ATTRIBS[0][3]), 0x0060_6014);
+        assert_eq!(find(PLANE_ATTRIBS[0][4]), 0x0300_0000);
+        assert!(!a.contains(&PLANE_ATTRIBS[2][0]));
+    }
+}

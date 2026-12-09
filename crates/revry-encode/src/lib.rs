@@ -8,6 +8,7 @@ pub mod backend;
 pub mod buffer;
 pub mod encoder;
 pub mod frame;
+pub mod gpu;
 pub mod mux;
 pub mod shrink;
 
@@ -19,6 +20,7 @@ pub use backend::{Backend, BackendPreference, Candidate, Codec, candidates};
 pub use buffer::{ReplayBuffer, Snapshot};
 pub use encoder::Encoder;
 pub use frame::{EncodedPacket, PixelFormat, Plane, TIME_BASE_DEN, VideoFrame};
+pub use gpu::{GpuFrame, Importer};
 pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, trim};
 pub use shrink::{
     AudioPlan, BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget,
@@ -98,6 +100,8 @@ pub enum EncodeError {
     NoEncoder(Vec<String>),
     Profile(String),
     BadFrame(String),
+    /// A hardware frame or context step failed.
+    Hw(String),
     UnknownStream(usize),
     BadRange(i64, i64),
     /// Nothing to write.
@@ -111,6 +115,7 @@ impl fmt::Display for EncodeError {
             Self::NoEncoder(a) => write!(f, "no encoder opened: {}", a.join("; ")),
             Self::Profile(m) => write!(f, "bad profile: {m}"),
             Self::BadFrame(m) => write!(f, "bad frame: {m}"),
+            Self::Hw(m) => write!(f, "hardware frames: {m}"),
             Self::UnknownStream(i) => write!(f, "packet for unknown stream {i}"),
             Self::BadRange(a, b) => write!(f, "bad range {a}..{b} ns"),
             Self::Empty => write!(f, "nothing to write"),

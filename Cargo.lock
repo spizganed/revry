@@ -1657,6 +1657,8 @@ dependencies = [
  "libc",
  "log",
  "pipewire",
+ "revry-core",
+ "revry-encode",
  "tempfile",
  "tokio",
  "x11rb",
@@ -1722,6 +1724,8 @@ name = "revry-encode"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "libc",
+ "libloading",
  "revry-core",
  "serde_json",
  "tempfile",

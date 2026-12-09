@@ -18,7 +18,7 @@ The spec is `AGENTS_SPEC.md`. The structure is in `docs/ARCHITECTURE.md`.
 | Milestone | State |
 |---|---|
 | M0 | Done. |
-| M1 | Code done. Capture (portal, PipeWire DMA-BUF with SHM fallback, X11 MIT-SHM) is not tested on hardware. Encode and the replay buffer pass tests with libx264. VA-API encode needs a hardware frames context from the DMA-BUF path. |
+| M1 | Code done. Capture (portal, PipeWire DMA-BUF with SHM fallback, X11 MIT-SHM). The DMA-BUF path (ADR 006) is tested on NVIDIA: sway GLES (DMA-BUF only) to NVENC. The AMD and Intel path (DRM PRIME to VA-API) is built and unit-tested for its pure parts: not tested on hardware. Encode and the replay buffer pass tests with libx264. |
 | M2 | Multi-track audio, remux and Shrink done. The AV1 container crop reads the real coded size from the sequence header; the test uses libsvtav1. Not tested on a real VCN4 GPU. |
 | M3 | Daemon pipeline, config, allowlist, save cue, hotkeys, tray, IPC and CLI (including `revry shrink`) done. `revry-daemon --synthetic` runs the full loop in the IPC test. Not tested on a real desktop. |
 | M4 | Not started. |
@@ -34,12 +34,15 @@ The spec is `AGENTS_SPEC.md`. The structure is in `docs/ARCHITECTURE.md`.
    - GlobalShortcuts on KDE, X11 key repeat, and the tray icon (also the halted state after a portal cancel).
    - `revry shrink` with NVENC.
    - The 2 h soak test: `docs/test-plans/m3-soak.md`.
-2. Add the VA-API hardware frames path (DMA-BUF import into a `hw_frames_ctx`). Until then, AMD and Intel cannot encode, and Shrink returns `NoEncoder` there. Nobody has AMD or Intel hardware to test it.
+2. Test the VA-API path (DMA-BUF capture and CPU frame upload) on AMD or Intel hardware. Nobody has this hardware now.
 3. Add the live NVENC capability probe (the TODO in `revry_core::gpu::resolve_profile`).
 4. Start M4: `gpui-kit` UI, 3 themes, wizard, settings, editor. Load the `ui-ux` skill first. Build and test the UI on the PC, because the phone has no GPU display.
 5. Release-time packaging steps: create the tag, generate `cargo-sources.json` for the Flatpak, set the AUR sums, add `.SRCINFO`, and run the `cargo packager` and `generate-rpm` builds once.
 
-Known limit: if the user pauses and resumes while a portal dialog is open, a second dialog can open.
+Known limits:
+
+- If the user pauses and resumes while a portal dialog is open, a second dialog can open.
+- xdg-desktop-portal-wlr 0.8.4 stops the stream when Revry renegotiates after the stream starts ("session already has a frame object"). This occurs when an import rejects a modifier. The `test-reject` feature (`REVRY_TEST_REJECT_MODIFIER=<hex>`) forces a rejection to show it.
 
 ## Verification commands
 

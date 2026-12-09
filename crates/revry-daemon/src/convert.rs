@@ -2,17 +2,20 @@
 //!
 //! SHM frames in BGRA order (`XRGB8888`, `ARGB8888`) and NV12 go to the
 //! encoder with no copy. Other packed 4-byte orders are reordered to BGRA
-//! in a scratch buffer. DMA-BUF frames are not supported here yet: the
-//! caller asks the capture to renegotiate to SHM.
+//! in a scratch buffer. DMA-BUF frames do not go through
+//! [`to_video_frame`]: [`to_dmabuf`] describes them for the GPU importer.
+
+use std::os::fd::AsFd;
 
 use revry_capture::frame::drm;
 use revry_capture::{CapturedFrame, FrameData};
+use revry_encode::gpu::{DmaBuf, DmaBufPlane};
 use revry_encode::{PixelFormat, Plane, VideoFrame};
 
 /// Why a frame cannot go to the encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConvertError {
-    /// A DMA-BUF frame. The consumer has no GPU import yet.
+    /// A DMA-BUF frame. The CPU path cannot read it: use [`to_dmabuf`].
     DmaBuf,
     UnsupportedFormat(u32),
     /// The buffer is smaller than the size and stride need.
@@ -29,6 +32,41 @@ fn bgr_offsets(fourcc: u32) -> Option<[usize; 3]> {
         drm::RGBX8888 | drm::RGBA8888 => Some([1, 2, 3]),
         _ => None,
     }
+}
+
+/// Describes a DMA-BUF frame for the GPU importer. `None` for an SHM frame
+/// or a DMA-BUF frame whose plane lists do not agree.
+pub fn to_dmabuf(f: &CapturedFrame) -> Option<DmaBuf<'_>> {
+    let FrameData::DmaBuf {
+        fds,
+        offsets,
+        strides,
+        modifier,
+        ..
+    } = &f.data
+    else {
+        return None;
+    };
+    if fds.is_empty() || fds.len() != offsets.len() || fds.len() != strides.len() {
+        return None;
+    }
+    let planes = fds
+        .iter()
+        .zip(offsets)
+        .zip(strides)
+        .map(|((fd, &offset), &pitch)| DmaBufPlane {
+            fd: fd.as_fd(),
+            offset,
+            pitch,
+        })
+        .collect();
+    Some(DmaBuf {
+        width: f.width,
+        height: f.height,
+        fourcc: f.format,
+        modifier: *modifier,
+        planes,
+    })
 }
 
 /// Make an encoder frame from `f`. `scratch` holds reordered pixels when
@@ -147,22 +185,41 @@ mod tests {
             to_video_frame(&f, &mut s),
             Err(ConvertError::UnsupportedFormat(0x1234))
         ));
-        let f = CapturedFrame {
-            width: 1,
-            height: 1,
-            format: drm::XRGB8888,
-            spa_format: None,
-            pts_ns: 0,
-            data: FrameData::DmaBuf {
-                fds: Vec::new(),
-                offsets: Vec::new(),
-                strides: Vec::new(),
-                modifier: 0,
-            },
-        };
+        let f = dmabuf_frame(Vec::new());
         assert_eq!(
             to_video_frame(&f, &mut s).unwrap_err(),
             ConvertError::DmaBuf
         );
+    }
+
+    fn dmabuf_frame(fds: Vec<std::os::fd::OwnedFd>) -> CapturedFrame {
+        let n = fds.len();
+        CapturedFrame {
+            width: 8,
+            height: 4,
+            format: drm::XRGB8888,
+            spa_format: None,
+            pts_ns: 0,
+            data: FrameData::DmaBuf {
+                fds,
+                offsets: vec![16; n],
+                strides: vec![32; n],
+                modifier: 5,
+                hold: None,
+            },
+        }
+    }
+
+    #[test]
+    fn dmabuf_frame_becomes_an_import_description() {
+        let fd = std::fs::File::open("/dev/null").unwrap().into();
+        let f = dmabuf_frame(vec![fd]);
+        let d = to_dmabuf(&f).unwrap();
+        assert_eq!((d.width, d.height, d.modifier), (8, 4, 5));
+        assert_eq!(d.fourcc, drm::XRGB8888);
+        assert_eq!((d.planes[0].offset, d.planes[0].pitch), (16, 32));
+        // No planes, and an SHM frame, give no description.
+        assert!(to_dmabuf(&dmabuf_frame(Vec::new())).is_none());
+        assert!(to_dmabuf(&shm(drm::XRGB8888, 1, 1, 4, vec![0; 4])).is_none());
     }
 }

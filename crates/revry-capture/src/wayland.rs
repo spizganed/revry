@@ -1,8 +1,10 @@
 //! Wayland capture: xdg-desktop-portal ScreenCast and a PipeWire stream.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
@@ -13,8 +15,7 @@ use crossbeam_channel::{Sender, TrySendError};
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
-use spa::buffer::ChunkFlags;
-use spa::buffer::meta::MetaHeader;
+use spa::buffer::{ChunkFlags, Data};
 use spa::param::ParamType;
 use spa::param::format::{MediaSubtype, MediaType};
 use spa::param::video::{VideoFlags, VideoInfoRaw};
@@ -24,7 +25,8 @@ use crate::diagnostics::{
     BackendKind, BufferDataType, BufferInfo, CapturePath, Diagnostics, NegotiatedParams,
     select_path, shm_copy_range, spa_to_drm_fourcc,
 };
-use crate::frame::{CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
+use crate::formats::{DmaBufFormats, Renegotiation, Step};
+use crate::frame::{BufferHold, CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
 use crate::pw_params;
 use crate::token;
 use crate::{CaptureError, ErrorSlot, report_error};
@@ -90,7 +92,15 @@ pub fn portal_available() -> bool {
 /// Commands to the PipeWire loop thread.
 enum Cmd {
     Stop,
-    RenegotiateShm,
+    /// A DMA-BUF import failed. Remove this modifier (`None`: all
+    /// modifiers) and negotiate again.
+    DropModifier(Option<u64>),
+    /// Give a held buffer back to the producer. `ptr` is the `pw_buffer`
+    /// address, `id` the number that `add_buffer` gave it.
+    Release {
+        ptr: usize,
+        id: u64,
+    },
 }
 
 /// A running portal session. The proxy and the session stay alive until
@@ -158,7 +168,7 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
 /// Wayland capture backend.
 pub struct WaylandCapture {
     diagnostics: Arc<Mutex<Diagnostics>>,
-    import_failed: Arc<AtomicBool>,
+    dmabuf: DmaBufFormats,
     error: ErrorSlot,
     token_path: Option<PathBuf>,
     cmd: Option<pw::channel::Sender<Cmd>>,
@@ -173,7 +183,7 @@ impl WaylandCapture {
         };
         Self {
             diagnostics: Arc::new(Mutex::new(diag)),
-            import_failed: Arc::new(AtomicBool::new(false)),
+            dmabuf: DmaBufFormats::default(),
             error: ErrorSlot::default(),
             token_path: token::restore_token_path(),
             cmd: None,
@@ -188,10 +198,19 @@ impl WaylandCapture {
             .unwrap_or_default()
     }
 
-    /// The consumer calls this when a DMA-BUF import fails. The stream then
-    /// renegotiates to SHM.
-    pub fn report_dmabuf_import_failure(&self) {
-        self.import_failed.store(true, Ordering::Relaxed);
+    /// Sets the DMA-BUF formats and modifiers to offer at the next start.
+    /// Empty (the default): SHM only.
+    pub fn set_dmabuf_formats(&mut self, formats: DmaBufFormats) {
+        self.dmabuf = formats;
+    }
+
+    /// The consumer calls this when a DMA-BUF import fails. The stream
+    /// removes `modifier` (`None`: all modifiers) and negotiates again.
+    /// When no modifier stays, the stream is SHM only.
+    pub fn report_dmabuf_failure(&self, modifier: Option<u64>) {
+        if let Some(cmd) = &self.cmd {
+            let _ = cmd.send(Cmd::DropModifier(modifier));
+        }
     }
 
     /// `true` while the capture thread runs.
@@ -214,16 +233,15 @@ impl WaylandCapture {
         // slot until a new start.
         self.stop();
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        self.import_failed.store(false, Ordering::Relaxed);
         let (ready_tx, ready_rx) = mpsc::channel();
         let diag = self.diagnostics.clone();
-        let import_failed = self.import_failed.clone();
+        let dmabuf = self.dmabuf.clone();
         let error = self.error.clone();
         let token_path = self.token_path.clone();
         let thread = std::thread::Builder::new()
             .name("revry-capture-wayland".into())
             .spawn(move || {
-                capture_thread(token_path, frames, diag, import_failed, error, ready_tx);
+                capture_thread(token_path, frames, diag, dmabuf, error, ready_tx);
             })
             .map_err(CaptureError::Io)?;
         match ready_rx.recv() {
@@ -265,7 +283,7 @@ fn capture_thread(
     token_path: Option<PathBuf>,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
-    import_failed: Arc<AtomicBool>,
+    dmabuf: DmaBufFormats,
     error: ErrorSlot,
     ready: Ready,
 ) {
@@ -289,7 +307,7 @@ fn capture_thread(
         node_id,
         fd,
     } = portal;
-    if let Err(e) = run_stream(fd, node_id, frames, diag, import_failed, &ready) {
+    if let Err(e) = run_stream(fd, node_id, frames, diag, dmabuf, &ready) {
         // Before connect, `start` waits for the error. After connect, the
         // receiver is gone: store the error for the owner.
         if let Err(mpsc::SendError(Err(e))) = ready.send(Err(e)) {
@@ -302,19 +320,23 @@ fn capture_thread(
     drop(proxy);
 }
 
+/// Live buffers of the stream: `pw_buffer` address to a number. A held
+/// buffer goes back to the stream only if its address still has the same
+/// number, so a buffer that the stream removed is never queued.
+type LiveBuffers = Rc<RefCell<HashMap<usize, u64>>>;
+
 /// Per-stream state that the listener callbacks share.
 struct StreamState {
     info: VideoInfoRaw,
     params: NegotiatedParams,
     has_format: bool,
-    renegotiation_sent: bool,
-    /// The producer accepted the SHM-first formats.
-    shm_accepted: Arc<AtomicBool>,
+    live: LiveBuffers,
+    reneg: Rc<RefCell<Renegotiation>>,
+    next_id: u64,
     /// The error that ends the stream. `run_stream` returns it.
     failure: ErrorSlot,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
-    import_failed: Arc<AtomicBool>,
     cmd: pw::channel::Sender<Cmd>,
     mainloop: pw::main_loop::MainLoopRc,
 }
@@ -331,7 +353,7 @@ fn run_stream(
     node_id: u32,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
-    import_failed: Arc<AtomicBool>,
+    dmabuf: DmaBufFormats,
     ready: &Ready,
 ) -> Result<(), CaptureError> {
     pw::init();
@@ -349,18 +371,19 @@ fn run_stream(
     )?;
 
     let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
-    let shm_accepted = Arc::new(AtomicBool::new(false));
     let failure = ErrorSlot::default();
+    let live = LiveBuffers::default();
+    let reneg = Rc::new(RefCell::new(Renegotiation::new(dmabuf.clone())));
     let state = StreamState {
         info: VideoInfoRaw::default(),
         params: NegotiatedParams::default(),
         has_format: false,
-        renegotiation_sent: false,
-        shm_accepted: shm_accepted.clone(),
+        live: live.clone(),
+        reneg: reneg.clone(),
+        next_id: 1,
         failure: failure.clone(),
         frames,
         diag: diag.clone(),
-        import_failed,
         cmd: cmd_tx.clone(),
         mainloop: mainloop.clone(),
     };
@@ -374,41 +397,76 @@ fn run_stream(
             }
         })
         .param_changed(on_param_changed)
+        .add_buffer(|_, st, buf| {
+            st.live.borrow_mut().insert(buf as usize, st.next_id);
+            st.next_id += 1;
+        })
+        .remove_buffer(|_, st, buf| {
+            st.live.borrow_mut().remove(&(buf as usize));
+        })
         .process(on_process)
         .register()?;
 
-    // The renegotiation runs from the loop, outside the process callback.
-    let reneg_stream = stream.clone();
+    // Commands run from the loop, outside the stream callbacks.
+    let loop_stream = stream.clone();
     let quit_loop = mainloop.clone();
-    let reneg_diag = diag;
-    let reneg_failure = failure.clone();
+    let loop_failure = failure.clone();
     let _attached = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         Cmd::Stop => quit_loop.quit(),
-        Cmd::RenegotiateShm => {
-            log::warn!("renegotiating the PipeWire stream with SHM formats first");
-            let bytes = pw_params::shm_first_formats();
-            match reneg_stream.update_params(&mut pods(&bytes)) {
-                // The producer has the new formats. If it keeps a DMA-BUF
-                // format, no new Format param comes, so the state comes
-                // from this result.
-                Ok(()) => {
-                    shm_accepted.store(true, Ordering::Relaxed);
-                    if let Ok(mut d) = reneg_diag.lock() {
-                        d.shm_renegotiated = true;
-                    }
-                }
-                Err(e) => {
+        Cmd::Release { ptr, id } => {
+            if live.borrow().get(&ptr) == Some(&id) {
+                // SAFETY: `ptr` came from `dequeue_raw_buffer` of this
+                // stream, and the stream has not removed it (same id).
+                unsafe { loop_stream.queue_raw_buffer(ptr as *mut pw::sys::pw_buffer) };
+            }
+        }
+        Cmd::DropModifier(modifier) => {
+            // `update_params` can call `param_changed` at once, so the
+            // borrow ends before it.
+            let (step, shm_only, bytes) = {
+                let mut r = reneg.borrow_mut();
+                let step = r.on_failure(modifier);
+                (
+                    step,
+                    r.offer().is_empty(),
+                    pw_params::enum_formats(r.offer()),
+                )
+            };
+            match step {
+                Step::Ignore => {}
+                Step::Fail => {
                     report_error(
-                        &reneg_failure,
-                        CaptureError::PipeWire(format!("SHM renegotiation failed: {e}")),
+                        &loop_failure,
+                        CaptureError::PipeWire(
+                            "the producer keeps a DMA-BUF format that cannot be imported".into(),
+                        ),
                     );
                     quit_loop.quit();
+                }
+                Step::Update => {
+                    if shm_only {
+                        log::warn!("DMA-BUF import failed; the stream is SHM only");
+                    } else {
+                        log::warn!(
+                            "DMA-BUF import failed with modifier {modifier:#x?}; negotiating again"
+                        );
+                    }
+                    if let Ok(mut d) = diag.lock() {
+                        d.renegotiations += 1;
+                    }
+                    if let Err(e) = loop_stream.update_params(&mut pods(&bytes)) {
+                        report_error(
+                            &loop_failure,
+                            CaptureError::PipeWire(format!("cannot update the formats: {e}")),
+                        );
+                        quit_loop.quit();
+                    }
                 }
             }
         }
     });
 
-    let bytes = pw_params::initial_formats();
+    let bytes = pw_params::enum_formats(&dmabuf);
     stream.connect(
         spa::utils::Direction::Input,
         Some(node_id),
@@ -455,6 +513,7 @@ fn on_param_changed(
     let spa_raw = st.info.format().as_raw();
     let size = st.info.size();
     st.params.modifier = modifier;
+    st.reneg.borrow_mut().on_format(modifier);
     st.has_format = true;
     if let Ok(mut d) = st.diag.lock() {
         d.set_format(
@@ -485,24 +544,99 @@ fn dup_fd(raw: i64) -> Option<OwnedFd> {
     (new >= 0).then(|| unsafe { OwnedFd::from_raw_fd(new) })
 }
 
+/// A dequeued buffer. It goes back to the stream on drop, unless `keep`
+/// takes it out.
+struct Dequeued<'a> {
+    stream: &'a pw::stream::Stream,
+    ptr: *mut pw::sys::pw_buffer,
+}
+
+impl Dequeued<'_> {
+    /// The buffer data planes and the header PTS (0 if none).
+    fn datas_and_pts(&mut self) -> (&mut [Data], u64) {
+        // SAFETY: `ptr` is a buffer of this stream that is not queued.
+        // PipeWire keeps the `spa_buffer`, its data and its metadata valid
+        // until the buffer goes back to the stream. `Data` is a
+        // transparent wrapper of `spa_data`.
+        unsafe {
+            let buf = (*self.ptr).buffer;
+            if buf.is_null() {
+                return (&mut [], 0);
+            }
+            let header = spa::sys::spa_buffer_find_meta_data(
+                buf,
+                spa::sys::SPA_META_Header,
+                std::mem::size_of::<spa::sys::spa_meta_header>(),
+            ) as *const spa::sys::spa_meta_header;
+            let pts = if header.is_null() {
+                0
+            } else {
+                (*header).pts.max(0) as u64
+            };
+            let n = (*buf).n_datas as usize;
+            if n == 0 || (*buf).datas.is_null() {
+                return (&mut [], pts);
+            }
+            (
+                std::slice::from_raw_parts_mut((*buf).datas.cast::<Data>(), n),
+                pts,
+            )
+        }
+    }
+
+    /// Keeps the buffer out of the stream. Returns its address.
+    fn keep(mut self) -> usize {
+        std::mem::replace(&mut self.ptr, std::ptr::null_mut()) as usize
+    }
+}
+
+impl Drop for Dequeued<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `ptr` came from `dequeue_raw_buffer` of this stream
+            // and is not queued yet.
+            unsafe { self.stream.queue_raw_buffer(self.ptr) };
+        }
+    }
+}
+
+/// Gives a held buffer back to the stream when it drops.
+struct Release {
+    cmd: pw::channel::Sender<Cmd>,
+    ptr: usize,
+    id: u64,
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        // After the stream stops, the loop is gone and the send fails.
+        // The stream then owns no buffers, so nothing is lost.
+        let _ = self.cmd.send(Cmd::Release {
+            ptr: self.ptr,
+            id: self.id,
+        });
+    }
+}
+
 fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
-    let Some(mut buffer) = stream.dequeue_buffer() else {
+    // SAFETY: `stream` is live. A null result means no buffer.
+    let ptr = unsafe { stream.dequeue_raw_buffer() };
+    if ptr.is_null() {
         return;
-    };
+    }
+    let mut buffer = Dequeued { stream, ptr };
     if !st.has_format {
         return;
     }
-    let pts_ns = buffer
-        .find_meta::<MetaHeader>()
-        .map(|h| h.pts())
-        .filter(|p| *p > 0)
-        .map_or_else(monotonic_ns, |p| p as u64);
-    let datas = buffer.datas_mut();
+    let (datas, header_pts) = buffer.datas_and_pts();
+    let pts_ns = if header_pts > 0 {
+        header_pts
+    } else {
+        monotonic_ns()
+    };
     if datas.is_empty() {
         return;
     }
-    st.params.dmabuf_import_failed = st.import_failed.load(Ordering::Relaxed);
-    st.params.shm_renegotiated = st.shm_accepted.load(Ordering::Relaxed);
 
     let raw = *datas[0].as_raw();
     let chunk = datas[0].chunk();
@@ -527,25 +661,6 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
     let size = st.info.size();
     let data = match decision.path {
         CapturePath::Skip => return,
-        CapturePath::Fail => {
-            fail(st, CaptureError::PipeWire(decision.reason.into()));
-            return;
-        }
-        CapturePath::RenegotiateShm => {
-            // The loop runs the command after this callback. Until then,
-            // the buffers drop. Then `shm_accepted` is set, or the stream
-            // ends with the error.
-            if !st.renegotiation_sent {
-                st.renegotiation_sent = true;
-                if st.cmd.send(Cmd::RenegotiateShm).is_err() {
-                    fail(
-                        st,
-                        CaptureError::PipeWire("cannot send the SHM renegotiation".into()),
-                    );
-                }
-            }
-            return;
-        }
         CapturePath::Shm => {
             let bpp = packed_bytes_per_pixel(format).unwrap_or(4);
             let stride = u32::try_from(chunk_stride)
@@ -577,11 +692,23 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
                 offsets.push(d.chunk().offset());
                 strides.push(d.chunk().stride().max(0) as u32);
             }
+            let Some(&id) = st.live.borrow().get(&(ptr as usize)) else {
+                count_drop(&st.diag);
+                return;
+            };
+            // The consumer reads the buffer on the GPU after this callback.
+            // The frame holds the buffer until then.
+            let release = Release {
+                cmd: st.cmd.clone(),
+                ptr: buffer.keep(),
+                id,
+            };
             FrameData::DmaBuf {
                 fds,
                 offsets,
                 strides,
                 modifier: st.params.modifier.unwrap_or(crate::frame::drm::MOD_INVALID),
+                hold: Some(BufferHold::new(Box::new(release))),
             }
         }
     };
