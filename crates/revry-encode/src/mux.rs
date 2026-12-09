@@ -26,14 +26,14 @@ impl Container {
         }
     }
 
-    fn muxer(self) -> &'static str {
+    pub(crate) fn muxer(self) -> &'static str {
         match self {
             Self::Mkv => "matroska",
             Self::Mp4 => "mp4",
         }
     }
 
-    fn header_options(self) -> Dictionary<'static> {
+    pub(crate) fn header_options(self) -> Dictionary<'static> {
         let mut d = Dictionary::new();
         if self == Self::Mp4 {
             d.set("movflags", "frag_keyframe+empty_moov+default_base_moof");
@@ -42,12 +42,12 @@ impl Container {
     }
 }
 
-fn open_output(path: &Path, container: Container) -> Result<format::context::Output, EncodeError> {
+pub(crate) fn open_output(path: &Path, container: Container) -> Result<format::context::Output, EncodeError> {
     Ok(format::output_as(path, container.muxer())?)
 }
 
 /// Add a stream that copies `parameters` and `metadata` (title, language).
-fn add_copy_stream(
+pub(crate) fn add_copy_stream(
     octx: &mut format::context::Output,
     parameters: ff::codec::Parameters,
     metadata: Dictionary<'_>,
@@ -56,9 +56,18 @@ fn add_copy_stream(
     ost.set_parameters(parameters);
     ost.set_metadata(metadata);
     // The source tag can be wrong for the output container. Let the muxer pick.
-    // SAFETY: `codecpar` is valid while the stream exists.
+    // A constant frame rate of the encoder goes to the stream, so the muxer
+    // writes it (Matroska `DefaultDuration`). Without it the muxer guesses
+    // the rate from packet durations that its time base rounds.
+    // SAFETY: `codecpar` and the stream are valid while the stream exists.
     unsafe {
-        (*ost.parameters().as_mut_ptr()).codec_tag = 0;
+        let par = ost.parameters().as_mut_ptr();
+        (*par).codec_tag = 0;
+        let rate = (*par).framerate;
+        if rate.num > 0 && rate.den > 0 {
+            (*ost.as_mut_ptr()).avg_frame_rate = rate;
+            (*ost.as_mut_ptr()).r_frame_rate = rate;
+        }
     }
     Ok(())
 }
@@ -78,7 +87,7 @@ fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
 
 /// The title and language of an input stream. Other tags (for example
 /// the Matroska `DURATION`) can be wrong after a remux, so they stay out.
-fn copied_metadata(ist: &format::stream::Stream<'_>) -> Dictionary<'static> {
+pub(crate) fn copied_metadata(ist: &format::stream::Stream<'_>) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     for (k, v) in ist.metadata().iter() {
         if k.eq_ignore_ascii_case("title") || k.eq_ignore_ascii_case("language") {
@@ -174,7 +183,7 @@ pub struct RemuxOptions {
     pub drop_streams: Vec<usize>,
 }
 
-fn to_ns(ts: i64, tb: Rational) -> i64 {
+pub(crate) fn to_ns(ts: i64, tb: Rational) -> i64 {
     ts.rescale(tb, Rational(1, 1_000_000_000))
 }
 
@@ -184,7 +193,7 @@ fn to_ns(ts: i64, tb: Rational) -> i64 {
 /// `video_delay` packets, and the muxer rejects packets without timestamps.
 /// The first dts is `pts - video_delay * frame duration`. Each later dts
 /// is the previous dts plus the packet duration.
-struct DtsFill {
+pub(crate) struct DtsFill {
     delay: i64,
     /// Frame duration in stream time-base units, from the average frame rate.
     frame: i64,
@@ -192,7 +201,7 @@ struct DtsFill {
 }
 
 impl DtsFill {
-    fn new(st: &format::stream::Stream<'_>) -> Self {
+    pub(crate) fn new(st: &format::stream::Stream<'_>) -> Self {
         // SAFETY: `codecpar` is valid while the input context exists.
         let delay = unsafe { (*st.parameters().as_ptr()).video_delay };
         let fps = st.avg_frame_rate();
@@ -208,7 +217,7 @@ impl DtsFill {
         }
     }
 
-    fn apply(&mut self, pkt: &mut ff::Packet) {
+    pub(crate) fn apply(&mut self, pkt: &mut ff::Packet) {
         let dur = if pkt.duration() > 0 {
             pkt.duration()
         } else {
@@ -232,7 +241,7 @@ impl DtsFill {
 }
 
 /// Rebases one packet to the output start and writes it.
-fn write_remuxed(
+pub(crate) fn write_remuxed(
     octx: &mut format::context::Output,
     mut pkt: ff::Packet,
     dts_fill: &mut DtsFill,
@@ -259,7 +268,7 @@ fn write_remuxed(
 
 /// What `remux` does with one input packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pick {
+pub(crate) enum Pick {
     Write,
     /// Keep the packet until the start is known, then ask again.
     Hold,
@@ -280,7 +289,7 @@ enum Pick {
 ///   are held and asked again.
 /// - A stream is done at its first packet with a timestamp at or after
 ///   `out`. When all kept streams are done, the selection stops.
-struct Selector {
+pub(crate) struct Selector {
     end_ns: Option<i64>,
     reference: usize,
     start_ns: Option<i64>,
@@ -289,7 +298,7 @@ struct Selector {
 }
 
 impl Selector {
-    fn new(range_ns: Option<(i64, i64)>, reference: usize, kept: &[bool]) -> Self {
+    pub(crate) fn new(range_ns: Option<(i64, i64)>, reference: usize, kept: &[bool]) -> Self {
         Self {
             end_ns: range_ns.map(|(_, b)| b),
             reference,
@@ -299,11 +308,11 @@ impl Selector {
     }
 
     /// The start of the output in ns, once known.
-    fn start_ns(&self) -> Option<i64> {
+    pub(crate) fn start_ns(&self) -> Option<i64> {
         self.start_ns
     }
 
-    fn pick(&mut self, i: usize, key: bool, pts_ns: Option<i64>, dts_ns: Option<i64>) -> Pick {
+    pub(crate) fn pick(&mut self, i: usize, key: bool, pts_ns: Option<i64>, dts_ns: Option<i64>) -> Pick {
         if self.done.get(i).copied().unwrap_or(true) {
             return Pick::Skip;
         }

@@ -1,0 +1,303 @@
+//! Export tests with libx264, libopus and ffmpeg.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use common::*;
+use ffmpeg_next as ff;
+use revry_encode::{
+    AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder, ExportError, ExportOptions, TrackEdit,
+    export, save_mkv,
+};
+
+const SECONDS: u32 = 6;
+const AMPLITUDE: f32 = 0.3;
+
+/// 6 s of 720p video with two Opus sine tracks ("Game", "Mic"), as MKV.
+fn make_source(path: &Path) {
+    let (buf, vparams) = record(SECONDS, 10);
+    let mut streams = vec![vparams];
+    for (i, title) in ["Game", "Mic"].iter().enumerate() {
+        let mut enc = AudioEncoder::open(128_000, i + 1, title).expect("libopus");
+        let block_ns = 1_000_000_000 * AUDIO_FRAME as i64 / i64::from(AUDIO_RATE);
+        for n in 0..(i64::from(SECONDS) * 1_000_000_000 / block_ns) {
+            let mut s = Vec::with_capacity(AUDIO_FRAME * AUDIO_CHANNELS);
+            for k in 0..AUDIO_FRAME {
+                let t = (n as usize * AUDIO_FRAME + k) as f32 / AUDIO_RATE as f32;
+                let v = (t * 440.0 * (i as f32 + 1.0) * std::f32::consts::TAU).sin() * AMPLITUDE;
+                s.extend([v, v]);
+            }
+            for p in enc.encode(n * block_ns, &s).expect("encode") {
+                buf.push(p);
+            }
+        }
+        for p in enc.finish().expect("flush") {
+            buf.push(p);
+        }
+        streams.push(enc.stream_params().clone());
+    }
+    save_mkv(&buf.snapshot(), &streams, path).expect("save source");
+}
+
+fn run(src: &Path, out: &Path, opts: &ExportOptions) -> Result<Vec<f64>, ExportError> {
+    let mut seen = Vec::new();
+    export(src, out, opts, &mut |p| seen.push(p), &AtomicBool::new(false))?;
+    Ok(seen)
+}
+
+/// `(codec name, title)` of each stream.
+fn streams(path: &Path) -> Vec<(String, Option<String>)> {
+    ff::init().unwrap();
+    let ictx = ff::format::input(path).unwrap();
+    ictx.streams()
+        .map(|s| {
+            let par = s.parameters();
+            (
+                format!("{:?}", par.id()),
+                s.metadata().get("title").map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// Packet sizes of stream `index`.
+fn packet_sizes(path: &Path, index: usize) -> Vec<usize> {
+    let mut ictx = ff::format::input(path).unwrap();
+    ictx.packets()
+        .filter(|(s, _)| s.index() == index)
+        .map(|(_, p)| p.size())
+        .collect()
+}
+
+/// Peak of the decoded samples of stream `index`, without the first and
+/// the last 0.2 s (the codec rings there).
+fn peak(path: &Path, index: usize) -> f32 {
+    use ff::format::Sample;
+    use ff::format::sample::Type as T;
+    let mut ictx = ff::format::input(path).unwrap();
+    let par = ictx.stream(index).unwrap().parameters();
+    let mut dec = ff::codec::context::Context::from_parameters(par)
+        .unwrap()
+        .decoder()
+        .audio()
+        .unwrap();
+    let mut rs: Option<ff::software::resampling::Context> = None;
+    let mut all: Vec<f32> = Vec::new();
+    let mut take = |dec: &mut ff::decoder::Audio| {
+        let mut f = ff::frame::Audio::empty();
+        while dec.receive_frame(&mut f).is_ok() {
+            if f.channel_layout().bits() == 0 {
+                f.set_channel_layout(ff::ChannelLayout::default(i32::from(f.channels())));
+            }
+            let rs = rs.get_or_insert_with(|| {
+                ff::software::resampling::Context::get(
+                    f.format(),
+                    f.channel_layout(),
+                    f.rate(),
+                    Sample::F32(T::Packed),
+                    ff::ChannelLayout::STEREO,
+                    AUDIO_RATE as u32,
+                )
+                .unwrap()
+            });
+            let mut out = ff::frame::Audio::new(
+                Sample::F32(T::Packed),
+                f.samples() + 1024,
+                ff::ChannelLayout::STEREO,
+            );
+            out.set_rate(AUDIO_RATE as u32);
+            rs.run(&f, &mut out).unwrap();
+            all.extend_from_slice(&out.plane::<f32>(0)[..out.samples() * 2]);
+        }
+    };
+    for (s, pkt) in ictx.packets() {
+        if s.index() == index {
+            dec.send_packet(&pkt).unwrap();
+            take(&mut dec);
+        }
+    }
+    dec.send_eof().unwrap();
+    take(&mut dec);
+    let skip = AUDIO_RATE as usize / 5 * 2;
+    assert!(all.len() > skip * 3, "too few samples: {}", all.len());
+    all[skip..all.len() - skip]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+fn no_part_files(dir: &Path) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let n = e.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!n.ends_with(".part"), "left over {n}");
+    }
+}
+
+#[test]
+fn trim_and_drop_one_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let opts = ExportOptions {
+        range_ns: Some((2_000_000_000, 5_000_000_000)),
+        audio: vec![TrackEdit {
+            stream: 2,
+            gain: 0.0,
+        }],
+    };
+    let seen = run(&src, &out, &opts).expect("export");
+    let (dur, _) = probe(&out);
+    // 1 s GOP: the start snaps back by less than 1 s.
+    assert!((3.0..=4.1).contains(&dur), "duration {dur}");
+    let s = streams(&out);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[0].0, "H264");
+    assert_eq!(s[1], ("OPUS".into(), Some("Game".into())));
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "not monotonic");
+    assert_eq!(seen.last(), Some(&1.0));
+    assert!(seen.len() <= 101);
+    no_part_files(dir.path());
+}
+
+#[test]
+fn gain_reencodes_one_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let opts = ExportOptions {
+        range_ns: None,
+        audio: vec![TrackEdit {
+            stream: 1,
+            gain: 0.5,
+        }],
+    };
+    run(&src, &out, &opts).expect("export");
+    let s = streams(&out);
+    assert_eq!(s.len(), 3, "{s:?}");
+    assert_eq!(s[1], ("OPUS".into(), Some("Game".into())));
+    assert_eq!(s[2], ("OPUS".into(), Some("Mic".into())));
+
+    let before = peak(&src, 1);
+    let after = peak(&out, 1);
+    assert!(before > 0.25, "source peak {before}");
+    let ratio = after / before;
+    assert!((0.4..=0.6).contains(&ratio), "peak ratio {ratio}");
+    // The untouched track is a stream copy: same packets.
+    assert_eq!(packet_sizes(&src, 2), packet_sizes(&out, 2));
+    assert_ne!(packet_sizes(&src, 1), packet_sizes(&out, 1));
+    // The re-encoded track covers the whole clip, in sync.
+    let (dur, _) = probe(&out);
+    assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
+}
+
+#[test]
+fn gain_above_one_clamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mp4");
+    let opts = ExportOptions {
+        range_ns: Some((1_000_000_000, 4_000_000_000)),
+        audio: vec![TrackEdit {
+            stream: 1,
+            gain: 8.0,
+        }],
+    };
+    run(&src, &out, &opts).expect("export");
+    let after = peak(&out, 1);
+    assert!((0.9..=1.3).contains(&after), "peak {after}");
+}
+
+#[test]
+fn cancel_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let cancel = AtomicBool::new(true);
+    let r = export(&src, &out, &ExportOptions::default(), &mut |_| {}, &cancel);
+    assert!(matches!(r, Err(ExportError::Cancelled)), "{r:?}");
+    assert!(!out.exists());
+    no_part_files(dir.path());
+}
+
+#[test]
+fn cancel_during_export_removes_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let cancel = AtomicBool::new(false);
+    let r = export(
+        &src,
+        &out,
+        &ExportOptions::default(),
+        &mut |p| {
+            if p >= 0.2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    );
+    assert!(matches!(r, Err(ExportError::Cancelled)), "{r:?}");
+    assert!(!out.exists());
+    no_part_files(dir.path());
+}
+
+#[test]
+fn existing_output_and_same_file_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    std::fs::write(&out, b"keep me").unwrap();
+    let opts = ExportOptions::default();
+    let e = run(&src, &out, &opts).unwrap_err();
+    assert!(matches!(e, ExportError::Io { .. }), "{e:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+
+    let before = std::fs::metadata(&src).unwrap().len();
+    let e = run(&src, &src, &opts).unwrap_err();
+    assert!(matches!(e, ExportError::Io { .. }), "{e:?}");
+    assert_eq!(std::fs::metadata(&src).unwrap().len(), before);
+    // Same file through another spelling.
+    let alias = dir.path().join(".").join("src.mkv");
+    assert!(run(&src, &alias, &opts).is_err());
+    no_part_files(dir.path());
+}
+
+#[test]
+fn progress_is_monotonic_and_ends_at_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mp4");
+    let seen = run(&src, &out, &ExportOptions::default()).expect("export");
+    assert!(seen.len() > 10, "{} calls", seen.len());
+    assert!(seen.len() <= 101);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "not increasing");
+    assert_eq!(seen.last(), Some(&1.0));
+}
+
+#[test]
+fn unwritable_folder_gives_eacces() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root ignores directory modes");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let ro = dir.path().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let e = run(&src, &ro.join("out.mkv"), &ExportOptions::default()).unwrap_err();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(e, ExportError::Io { .. }), "{e:?}");
+    assert_eq!(e.errno(), Some(libc::EACCES));
+}
