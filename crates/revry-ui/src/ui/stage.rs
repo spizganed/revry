@@ -1064,7 +1064,8 @@ impl Stage {
                     })
                     .bg(look.c(|p| p.tick))
             }))
-            // The playhead: the one bold mark of the deck.
+            // The playhead: Signal Vermilion, like the playhead line on the
+            // thumbnail strip.
             .when(ready, |el| {
                 el.child(
                     div()
@@ -1074,7 +1075,7 @@ impl Stage {
                         .bottom_0()
                         .left(relative(fraction))
                         .w(size::PLAYHEAD_W)
-                        .bg(look.c(|p| p.playhead)),
+                        .bg(look.c(|p| p.signal)),
                 )
             })
     }

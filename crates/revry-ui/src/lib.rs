@@ -4,6 +4,7 @@
 //! clip folder and the hotkey, polls the daemon with `Status` over IPC and
 //! keeps its own preferences in `ui.toml`.
 
+pub mod assets;
 pub mod daemon;
 pub mod edit;
 pub mod fonts;

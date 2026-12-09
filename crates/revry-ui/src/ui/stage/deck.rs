@@ -5,21 +5,25 @@
 use std::time::Duration;
 
 use gpui_kit::TestSupportExt;
+use gpui_kit::base::spring;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled,
-    StyledImage, canvas, div, img, relative,
+    AnyElement, App, Context, CursorStyle, Div, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderOnce,
+    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, relative,
+    transparent_black,
 };
 
 use super::{Load, Stage, reveal, tick_steps};
+use crate::assets::{VOLUME_ON, VOLUME_X};
 use crate::edit::{self, Format, Handle};
 use crate::library::{format_duration, format_timecode};
-use crate::tokens::{DIM_OUTSIDE, HANDLE_HOVER, Look, size, space, text};
+use crate::tokens::{DIM_OUTSIDE, HANDLE_HOVER, Look, Motion, size, space, text};
 
 /// The tabs of the deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,76 +72,104 @@ impl Stage {
         };
         let tab = |id: &'static str, label: &'static str, key: &str, which: DeckTab| {
             let selected = self.tab == which;
-            Button::new(id)
-                .ghost()
-                .small()
+            choice(Button::new(id).small(), selected, false, look)
+                .w(size::TAB_W)
                 .label(label)
                 .tooltip(format!("{label} ({key})"))
-                .selected(selected)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_tab(which, cx)))
         };
-        h_flex()
+        let tabs = h_flex()
             .id("deck-tabs")
-            .h(size::BAR)
-            .px(space::MD)
-            .gap(space::XS)
+            .relative()
+            .h_full()
             .child(tab("tab-trim", "Video & Trim", "Ctrl+1", DeckTab::Trim))
             .child(tab("tab-audio", "Audio", "Ctrl+2", DeckTab::Audio))
+            .child(SlideMark {
+                id: "tab-line",
+                at: self.tab as usize,
+                count: 2,
+                mark: div().bottom_0().h(size::TAB_LINE).bg(look.c(|p| p.text)),
+            });
+        h_flex()
+            .h(size::BAR)
+            .px(space::MD)
+            .gap(space::LG)
+            .child(tabs)
             .child(div().flex_1())
             .child(right)
     }
 
-    /// In, Out, length and the output format.
+    /// The trim readout (In, Out, length) and the format switch.
     fn render_marks(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
         let trim = self.trim();
-        let ed = self.editor.as_ref();
-        let format = ed.map(|e| e.format);
+        let format = self.editor.as_ref().map(|e| e.format);
         let busy = self.job.is_some() || trim.is_none();
-        let mark = |id: &'static str, label: &'static str, value: Option<Duration>| {
+        let pair = |id: &'static str, label: &'static str, value: String| {
             h_flex()
                 .id(id)
-                .w(size::MARK_W)
                 .gap(space::XS)
-                .text_size(text::DETAIL)
                 .child(div().text_color(look.c(|p| p.text_muted)).child(label))
                 .child(
                     div()
                         .font_family(look.mono_font())
                         .text_color(look.c(|p| p.text))
-                        .child(value.map_or_else(|| "--".to_string(), format_timecode)),
+                        .child(value),
                 )
         };
-        let fmt = |f: Format| {
-            Button::new(("format", f as usize))
-                .ghost()
-                .xsmall()
-                .label(f.label())
-                .tooltip(format!("Save as {} (F switches)", f.label()))
-                .selected(format == Some(f))
-                .disabled(busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_format(f, cx)))
-        };
-        h_flex()
+        let time =
+            |value: Option<Duration>| value.map_or_else(|| "--".to_string(), format_timecode);
+        let readout = h_flex()
+            .id("trim-readout")
             .gap(space::MD)
-            .child(mark("mark-in", "In", trim.map(|t| t.start())))
-            .child(mark("mark-out", "Out", trim.map(|t| t.end())))
-            .child(
-                div()
-                    .id("mark-length")
-                    .font_family(look.mono_font())
-                    .text_size(text::DETAIL)
-                    .text_color(look.c(|p| p.text_muted))
-                    .child(trim.map_or_else(String::new, |t| format_duration(t.length()))),
+            .text_size(text::DETAIL)
+            .child(pair("mark-in", "In", time(trim.map(|t| t.start()))))
+            .child(pair("mark-out", "Out", time(trim.map(|t| t.end()))))
+            .child(pair(
+                "mark-length",
+                "Length",
+                trim.map_or_else(|| "--".to_string(), |t| format_duration(t.length())),
+            ));
+        let segment = |f: Format| {
+            choice(
+                Button::new(("format", f as usize)).xsmall(),
+                format == Some(f),
+                busy,
+                look,
             )
+            .w(size::SEGMENT_W)
+            .h_full()
+            .label(f.label())
+            .tooltip(format!("Save as {} (F switches)", f.label()))
+            .disabled(busy)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_format(f, cx)))
+        };
+        let switch = h_flex()
+            .id("format-switch")
+            .relative()
+            .h(size::SEGMENT_H)
+            .p(space::XXS)
+            .bg(look.c(|p| p.canvas))
+            .border_1()
+            .border_color(look.c(|p| p.border))
+            .rounded(size::RADIUS)
             .child(
-                h_flex()
-                    .gap(space::XXS)
-                    .pl(space::SM)
-                    .border_l_1()
-                    .border_color(look.c(|p| p.border))
-                    .child(fmt(Format::Mkv))
-                    .child(fmt(Format::Mp4)),
+                // The thumb sits behind the segments, inside the padding.
+                div().absolute().inset(space::XXS).child(SlideMark {
+                    id: "format-thumb",
+                    at: format.map_or(0, |f| f as usize),
+                    count: 2,
+                    mark: div()
+                        .top_0()
+                        .rounded(size::RADIUS)
+                        .bg(look.c(|p| p.selected))
+                        .border_1()
+                        .border_color(look.c(|p| p.tick))
+                        .when(format.is_none(), |el| el.invisible()),
+                }),
             )
+            .child(segment(Format::Mkv))
+            .child(segment(Format::Mp4));
+        h_flex().gap(space::LG).child(readout).child(switch)
     }
 
     /// The fraction of the strip under `x`, not clamped.
@@ -320,8 +352,8 @@ impl Stage {
                         .top_0()
                         .bottom_0()
                         .left(relative(playhead))
-                        .w(size::PLAYHEAD_W)
-                        .bg(look.c(|p| p.playhead)),
+                        .w(size::STRIP_PLAYHEAD_W)
+                        .bg(signal),
                 )
                 .child(handle("handle-in", true))
                 .child(handle("handle-out", false))
@@ -358,6 +390,7 @@ impl Stage {
         v_flex()
             .id("trim-body")
             .size_full()
+            .justify_center()
             .px(space::LG)
             .py(space::SM)
             .gap(space::XS)
@@ -452,11 +485,10 @@ impl Stage {
             } else {
                 String::new()
             };
-            // The kit has no speaker icon: a "Mute" toggle, as on a mixer.
-            let tip = if mix.muted {
-                format!("Unmute {}{key}", track.title)
+            let (tip, icon) = if mix.muted {
+                (format!("Unmute {}{key}", track.title), VOLUME_X)
             } else {
-                format!("Mute {}{key}", track.title)
+                (format!("Mute {}{key}", track.title), VOLUME_ON)
             };
             let readout = if mix.output_gain() == 0.0 {
                 "Muted".to_string()
@@ -474,10 +506,17 @@ impl Stage {
                 .px(space::LG)
                 .gap(space::MD)
                 .child(
+                    // The icon fades in when it changes (Reveal).
                     Button::new(("mute", ix))
                         .ghost()
-                        .small()
-                        .label("Mute")
+                        .w(size::TARGET)
+                        .h(size::TARGET)
+                        .child(reveal(
+                            Icon::empty().path(icon).w(size::ICON).h(size::ICON),
+                            ("mute-icon", ix * 2 + usize::from(mix.muted)),
+                            cx,
+                        ))
+                        .accessibility_label(format!("Mute {}", track.title))
                         .tooltip(tip)
                         .selected(mix.muted)
                         .toggled(mix.muted)
@@ -523,5 +562,48 @@ impl Stage {
             ("audio-lanes", self.editor_seq as usize),
             cx,
         )
+    }
+}
+
+/// Style a button as one choice of a set (a deck tab, a segment): no fill
+/// of its own, main text when selected, muted text otherwise. The set
+/// draws its selection mark (`SlideMark`) behind or under it. A disabled
+/// choice keeps the kit disabled colours.
+fn choice(button: Button, selected: bool, disabled: bool, look: &Look) -> Button {
+    button
+        .ghost()
+        .selected(selected)
+        .bg(transparent_black())
+        .when(!disabled, |b| {
+            b.text_color(if selected {
+                look.c(|p| p.text)
+            } else {
+                look.c(|p| p.text_muted)
+            })
+        })
+}
+
+/// The selection mark of a set of equal-width choices: the deck tab
+/// underline or the thumb of a segmented control. It slides to choice
+/// `at` with the Slide spring; with reduced motion it moves at once. Place
+/// it in a `relative` parent as wide as the choices.
+#[derive(IntoElement)]
+struct SlideMark {
+    id: &'static str,
+    at: usize,
+    count: usize,
+    /// The mark without its horizontal place and width.
+    mark: Div,
+}
+
+impl RenderOnce for SlideMark {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let share = 1.0 / self.count.max(1) as f32;
+        let at = spring(self.id, self.at as f32, Motion::slide_spring(), window, cx);
+        self.mark
+            .absolute()
+            .bottom_0()
+            .left(relative(at * share))
+            .w(relative(share))
     }
 }

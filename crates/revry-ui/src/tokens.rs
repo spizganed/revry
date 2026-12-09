@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::base::Spring;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Global, Hsla, Pixels, Rems, Rgba, Window, px, rems, rgb};
 use serde::{Deserialize, Serialize};
@@ -110,9 +111,6 @@ pub struct Palette {
     pub stage: u32,
     /// Tick marks of the scrub bar.
     pub tick: u32,
-    /// The playhead. Neutral and high contrast; vermilion is kept for
-    /// live state and the trim handles.
-    pub playhead: u32,
 }
 
 const SIGNAL_VERMILION: u32 = 0xFF453A;
@@ -137,7 +135,6 @@ impl ThemeName {
                 focus: 0xF4F4F5,
                 stage: 0x000000,
                 tick: 0x3A3A41,
-                playhead: 0xF4F4F5,
             },
             Self::StudioCharcoal => Palette {
                 canvas: 0x18191C,
@@ -155,7 +152,6 @@ impl ThemeName {
                 focus: 0xF2F3F5,
                 stage: 0x000000,
                 tick: 0x4A4E55,
-                playhead: 0xF2F3F5,
             },
             Self::DaylightPaper => Palette {
                 canvas: 0xF5F5F4,
@@ -173,7 +169,6 @@ impl ThemeName {
                 focus: 0x18181B,
                 stage: 0x0B0B0D,
                 tick: 0xC9C9CF,
-                playhead: 0x18181B,
             },
         }
     }
@@ -237,6 +232,9 @@ pub mod size {
     /// Scrub bar track and playhead.
     pub const TRACK: Rems = rems(0.25);
     pub const PLAYHEAD_W: Rems = rems(0.1875);
+    /// The playhead line on the thumbnail strip. Thinner than the scrub
+    /// bar playhead, so it does not cover the frames.
+    pub const STRIP_PLAYHEAD_W: Pixels = px(2.);
     pub const SCRUB: Rems = rems(2.0);
     pub const TICK_MAJOR: Rems = rems(0.625);
     pub const TICK_MINOR: Rems = rems(0.3125);
@@ -257,12 +255,13 @@ pub mod size {
     pub const WINDOW_H: Pixels = px(800.);
     /// Thumbnail file size in pixels (2x the row size at 16 px rem).
     pub const THUMB_PX: (u32, u32) = (160, 90);
-    /// Editor deck body under the tab bar.
-    pub const DECK_BODY: Rems = rems(7.5);
+    /// Editor deck body under the tab bar. It holds 4 audio lanes (the
+    /// spec lists 4 apps) without a scroll.
+    pub const DECK_BODY: Rems = rems(8.5);
     /// Time ruler above the timeline strip.
     pub const RULER: Rems = rems(1.25);
     /// Timeline thumbnail strip.
-    pub const STRIP: Rems = rems(3.5);
+    pub const STRIP: Rems = rems(4.5);
     /// Width of a trim handle.
     pub const HANDLE_W: Rems = rems(0.75);
     /// Grip line inside a trim handle.
@@ -275,12 +274,21 @@ pub mod size {
     pub const STRIP_COUNT: usize = 24;
     pub const STRIP_PX: (u32, u32) = (160, 90);
     /// Audio lane row.
-    pub const LANE: Rems = rems(2.5);
+    pub const LANE: Rems = rems(2.);
     /// Volume slider and its readout.
     pub const SLIDER_W: Rems = rems(14.);
     pub const PERCENT_W: Rems = rems(3.5);
-    /// In, Out and length readouts in the transport.
-    pub const MARK_W: Rems = rems(7.5);
+    /// Width of one deck tab. The tabs have one width, so the sliding
+    /// underline only moves and does not change its width.
+    pub const TAB_W: Rems = rems(7.5);
+    /// Width of one segment of a segmented control (the format switch).
+    pub const SEGMENT_W: Rems = rems(3.);
+    /// Height of a segmented control.
+    pub const SEGMENT_H: Rems = rems(1.75);
+    /// Height of the underline of the selected deck tab.
+    pub const TAB_LINE: Pixels = px(2.);
+    /// Icon in an icon button.
+    pub const ICON: Rems = rems(1.);
     /// Save progress bar.
     pub const PROGRESS_W: Rems = rems(6.);
     pub const PROGRESS_H: Rems = rems(0.25);
@@ -312,6 +320,9 @@ pub enum Motion {
     Reveal,
     /// Looping indicator (spinner, REC pulse).
     Pulse,
+    /// A selection mark moves to the new choice: the deck tab underline
+    /// and the thumb of a segmented control. A spring.
+    Slide,
 }
 
 impl Motion {
@@ -321,6 +332,7 @@ impl Motion {
             Self::Panel => Duration::from_millis(180),
             Self::Reveal => Duration::from_millis(140),
             Self::Pulse => Duration::from_millis(1600),
+            Self::Slide => Duration::from_millis(220),
         }
     }
 
@@ -328,9 +340,17 @@ impl Motion {
     /// A reveal stays a short fade, because a fade does not move content.
     pub fn duration(self, reduce: bool) -> Duration {
         match (self, reduce) {
-            (Self::Panel | Self::Press | Self::Pulse, true) => Duration::ZERO,
+            (Self::Panel | Self::Press | Self::Pulse | Self::Slide, true) => Duration::ZERO,
             _ => self.base(),
         }
+    }
+
+    /// The spring of the Slide role, for a value from 0 to 1. GPUI settles
+    /// a spring at once with reduced motion.
+    pub fn slide_spring() -> Spring {
+        Spring::new(Self::Slide.base())
+            .with_damping(SLIDE_DAMPING)
+            .with_epsilon(SLIDE_EPSILON)
     }
 
     /// Ease-out cubic for enter and move roles.
@@ -338,6 +358,13 @@ impl Motion {
         1.0 - (1.0 - t).powi(3)
     }
 }
+
+/// Damping ratio of the Slide spring. Below 1, so the mark overshoots a
+/// little and settles.
+const SLIDE_DAMPING: f32 = 0.8;
+/// The Slide spring stops when it is this near to its target (a fraction
+/// of the control width).
+const SLIDE_EPSILON: f32 = 0.001;
 
 /// Time after which an action shows progress.
 pub const PROGRESS_DELAY: Duration = Duration::from_millis(300);
@@ -505,8 +532,7 @@ mod tests {
             assert!(contrast(p.signal, p.panel) >= 3.0, "{theme:?} signal");
             assert!(contrast(p.focus, p.panel) >= 3.0, "{theme:?} focus");
             assert!(contrast(p.signal, p.stage) >= 3.0, "{theme:?} handle");
-            assert!(contrast(p.playhead, p.panel) >= 3.0, "{theme:?} playhead");
-            assert!(contrast(p.playhead, p.canvas) >= 3.0, "{theme:?} playhead");
+            assert!(contrast(p.signal, p.canvas) >= 3.0, "{theme:?} playhead");
         }
     }
 
@@ -535,5 +561,6 @@ mod tests {
         assert_eq!(Motion::Panel.duration(true), Duration::ZERO);
         assert!(Motion::Reveal.duration(true) > Duration::ZERO);
         assert!(Motion::Panel.duration(false) > Duration::ZERO);
+        assert_eq!(Motion::Slide.duration(true), Duration::ZERO);
     }
 }

@@ -1,6 +1,6 @@
 # UI design (`revry-ui`)
 
-Status: M4 phase 2 (shell, library, player, editor deck, Save, Shrink). Upload, the wizard and settings come in later phases.
+Status: M4 phase 3 (shell, library, player, editor deck, Save, Shrink, polish). Upload, the wizard and settings come in later phases.
 
 ## Principle
 
@@ -9,7 +9,7 @@ Revry is a replay deck, not a video editor. Each screen has one job, and its mai
 - Library: find the moment. Compact rows (thumbnail, title, one mono detail line), newest first.
 - Stage: watch it, cut it and save it in seconds. Save is the main action of the stage.
 
-The bold part is the deck only: the vermilion In and Out handles, the mono timecode readout and the hairline ticks of the scrub bar. The playhead is neutral (`playhead`, the text colour), so it never looks like a handle. Everything else is quiet: flat panels, 1 px borders, no gradients, no glows, no shadows. A primary button is the text colour on the canvas, not vermilion, because vermilion means "live" and "the playhead".
+The bold part is the deck only: the vermilion In and Out handles, the vermilion playhead, the mono timecode readout and the hairline ticks of the scrub bar. The playhead is a Signal Vermilion line (`signal` fill) on the scrub bar and on the thumbnail strip, so the two agree. It stays a thin line and has no grip, so it does not look like a handle. Everything else is quiet: flat panels, 1 px borders, no gradients, no glows, no shadows. A primary button is the text colour on the canvas, not vermilion, because vermilion means "live" and "the playhead".
 
 ## Layout
 
@@ -23,7 +23,8 @@ The bold part is the deck only: the vermilion In and Out handles, the mono timec
 |             |----------------------------------------------------------|
 |             | ▶ 00:12.34 / 00:30.00 |--|----|----|----|----|----|----| |
 |             |----------------------------------------------------------|
-|             | [Video & Trim] [Audio]   In 00:02.00 Out 00:12.00 0:10 MKV MP4 |
+|             | Video & Trim  Audio    In 00:02.00 Out 00:12.00 Length 0:10 [MKV|MP4] |
+|             | ‾‾‾‾‾‾‾‾‾‾‾‾                                             |
 |             |  0:00     0:05     0:10     0:15     0:20     0:25       |
 | ● REC 60s   | ▌[]][][][][][][][][][][][][][][][][][][][][][][][][]▐     |
 +-------------+----------------------------------------------------------+
@@ -32,9 +33,9 @@ The bold part is the deck only: the vermilion In and Out handles, the mono timec
 - Sidebar (`ui/app.rs`): header (brand, Appearance menu, collapse), the library list, the status footer. Collapsed, it is a rail with the brand, the expand button and the status mark (tooltip) with its action.
 - Stage (`ui/stage.rs`): title bar with the action strip at its right end, picture, transport (play or pause, timecode, scrub bar), editor deck.
 - Action strip (`ui/stage/jobs.rs`): the live size estimate (mono, muted), Save (primary) and Shrink (outline, popover). While a job runs for more than 300 ms, the strip shows its progress and Cancel instead.
-- Editor deck (`ui/stage/deck.rs`): a tab row and a body of fixed height, so a tab change does not move the picture.
-  - Video & Trim: In, Out and the output length (mono), the format override (MKV, MP4), a time ruler and the thumbnail strip with the In and Out handles. Outside the range the strip is dimmed (`DIM_OUTSIDE`); 2 px vermilion edges mark the range. In hangs to the left of its mark and Out to the right, so neither covers the range.
-  - Audio: one lane for each audio track: a "Mute" toggle (the kit has no speaker icon), track title, volume slider (0 to 200 %), readout. A note says that the change applies to the saved file and the preview has no sound.
+- Editor deck (`ui/stage/deck.rs`): a tab row and a body of fixed height, so a tab change does not move the picture. The tabs have one width (`TAB_W`). A 2 px underline in the text colour marks the selected tab and slides to the new tab (Slide).
+  - Video & Trim: one trim readout (In, Out and Length, mono values, even `space::MD` gaps), the format switch, a time ruler and the thumbnail strip with the In and Out handles and the playhead line. The format switch is a segmented control: a hairline track on the canvas, two segments of one width (`SEGMENT_W`) and a thumb in the `selected` colour with a `tick` border that slides to the selected format (Slide). Outside the range the strip is dimmed (`DIM_OUTSIDE`); 2 px vermilion edges mark the range. In hangs to the left of its mark and Out to the right, so neither covers the range.
+  - Audio: one lane for each audio track: a mute icon button (speaker `volume-2`, muted `volume-x`; the tooltip and the screen reader label name the track), track title, volume slider (0 to 200 %), readout. The icon fades in when it changes (Reveal). The body holds 4 lanes without a scroll (`DECK_BODY`, `LANE`). A note says that the change applies to the saved file and the preview has no sound.
 - Message (snackbar): at the bottom of the picture, so it never covers the deck, at most `SNACK_W` wide. A result hides after `SNACK_HIDE`; an error stays until closed.
 
 ## Tokens
@@ -55,9 +56,11 @@ Signal Vermilion #FF453A on white is 3.0:1, below 4.5:1 for text. So vermilion t
 
 Type presets: A = Ubuntu + Cascadia Mono (default), B = Inter + JetBrains Mono. Mono is used for every number: timecodes, durations, sizes, dates, the clip count, "REC 60s". The fonts are in the binary (`assets/fonts`, OFL and Ubuntu Font License texts next to them).
 
+Icons come from the gpui-kit Lucide set. The kit does not bundle `volume-2` and `volume-x` by default, so the binary carries them (`assets/icons`, the Lucide ISC licence text next to them). `src/assets.rs` serves them under `revry/icons/` and gives every other path to the gpui-kit `Assets`.
+
 Spacing follows the gpui-kit scale (2, 4, 8, 12, 16, 24, 32 px at a 16 px rem). Sizes are in rem, so a larger base font scales the whole UI. The hairline is 1 physical px on purpose.
 
-Motion roles (`tokens::Motion`): Press 90 ms, Panel 180 ms (sidebar width, ease-out cubic), Reveal 140 ms, Pulse 1600 ms. With reduced motion (`cx.reduce_motion()`, from the desktop portal) the movement roles are 0 ms. The deck body (on a tab change), the strip frames (when they load), the audio lanes, the action strip (idle or busy) and the message fade in with Reveal. A fade does not move content, so it stays with reduced motion. The gpui-kit popover has its own 150 ms open motion.
+Motion roles (`tokens::Motion`): Press 90 ms, Panel 180 ms (sidebar width, ease-out cubic), Reveal 140 ms, Pulse 1600 ms, Slide 220 ms (a spring with damping 0.8: the tab underline and the format thumb; a second change during a slide turns the mark from where it is). With reduced motion (`cx.reduce_motion()`, from the desktop portal) the movement roles are 0 ms. The deck body (on a tab change), the strip frames (when they load), the audio lanes, the mute icon, the action strip (idle or busy) and the message fade in with Reveal. The Slide spring settles at once with reduced motion. Hover and pressed colours of gpui-kit buttons change at once: the kit has no transition for them. A fade does not move content, so it stays with reduced motion. The gpui-kit popover has its own 150 ms open motion.
 
 ## States
 
@@ -67,6 +70,9 @@ Motion roles (`tokens::Motion`): Press 90 ms, Panel 180 ms (sidebar width, ease-
 | Row | default, hover, selected, selected with keyboard focus (2 px focus ring), thumbnail loading (flat slot), thumbnail failed (warning icon), long title (ellipsis) |
 | Stage | no clips (how to save the first clip, with the configured hotkey), no clip open (pick one, keys), opening (spinner after 300 ms), playing, paused, ended, looping inside the trim range, failed (FFmpeg message and the next step) |
 | Strip | frames loading (flat slots), frame failed (empty slot), ready, handle drag (the picture follows the handle) |
+| Deck tabs | default (muted text), hover (hover fill, text colour), pressed, selected (text colour and the underline), focus-visible (focus ring) |
+| Format switch | default, hover, pressed, selected (thumb), focus-visible (focus ring), disabled while a job runs or the clip opens (kit disabled text; the thumb stays) |
+| Mute button | playing (`volume-2`), muted (`volume-x` on the selected fill), hover, pressed, focus-visible, disabled while a job runs |
 | Audio tab | loading (spinner), read error (Save copies the tracks unchanged), no audio tracks, lanes; a muted lane has muted text, a disabled slider and the readout "Muted" |
 | Save | disabled with the reason in the tooltip (still opening, cannot read the clip, a job runs, In equals Out, nothing changed), ready, saving (progress bar and percent after 300 ms, Cancel), cancelled (message: no file was written), failed (message: what failed and what to do; the original is unchanged), done (message with the new name; the new clip appears in the library and gets selected) |
 | Shrink | disabled with the reason (still opening, the daemon does not run, a job runs), popover open (10, 25, 50 MB, custom MB; a note when a trim is set: Shrink uses the whole clip), custom size error (the valid range), shrinking (spinner, target, Cancel), cancelled, failed (the daemon error or no answer, with the next step), done (like Save) |
@@ -121,4 +127,4 @@ Decision: keep this path for v1. The native Window Composition presenter is not 
 
 `cargo test -p revry-ui`: unit tests (tokens and contrast, titles and formats, folder scan, thumbnail cache key, footer states, IPC poll against a fake socket, prefs file, tick steps, picture fit, the Shrink IPC call against a fake socket, and the editor rules in `edit.rs`: trim, marks, handle pick, keyframe snap, estimate, Save rules, export options, output names, error text, custom Shrink size) and UI integration tests in `tests/ui.rs` with `#[gpui_kit::test]` (empty library, arrow-key selection, sidebar collapse, footer states, theme action, trim keys with Save to a new clip, Audio tab and format override, Shrink disabled reason, popover and error). The editor tests make a real 320x180 MPEG-4 clip with FFmpeg.
 
-Screenshots: `local/shots/m4-p1-*.png` and `local/shots/m4-p2-*.png` (not in git). They come from a private headless sway (`grim`) and Xvfb, never the user's desktop.
+Screenshots: `local/shots/m4-p1-*.png`, `m4-p2-*.png` and `m4-p3-*.png` (not in git). They come from a private headless sway (`grim`) and Xvfb, never the user's desktop.

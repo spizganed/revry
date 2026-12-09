@@ -191,7 +191,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// Run the GUI until the window closes.
 pub fn run(opts: AppOptions) {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(crate::assets::Assets)
         .run(move |cx| {
             init(&opts, cx);
             let options = window_options(cx);
