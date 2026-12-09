@@ -54,7 +54,7 @@ The bold part is the deck only: the vermilion In and Out handles, the vermilion 
 
 Signal Vermilion #FF453A on white is 3.0:1, below 4.5:1 for text. So vermilion text uses `signal_text`, a lighter or darker tone per theme. The fill (dot, playhead) stays #FF453A. Emerald #22C55E is kept for "Recommended" fills only. The unit test `text_contrast_is_at_least_4_5_in_every_theme` checks text, muted, signal and error text on canvas, panel, hover and selected surfaces in all 3 themes.
 
-Type presets: A = Ubuntu + Cascadia Mono (default), B = Inter + JetBrains Mono. Mono is used for every number: timecodes, durations, sizes, dates, the clip count, "REC 60s". The fonts are in the binary (`assets/fonts`, OFL and Ubuntu Font License texts next to them).
+Type presets: A = Ubuntu + Cascadia Mono (default), B = Inter + JetBrains Mono. Mono is used for every number: timecodes, durations, sizes, dates, the clip count, "REC 60s". The fonts are in the binary (`crates/revry-ui/assets/fonts`, OFL and Ubuntu Font License texts next to them).
 
 Icons come from the gpui-kit Lucide set. The kit does not bundle `volume-2` and `volume-x` by default, so the binary carries them (`assets/icons`, the Lucide ISC licence text next to them). `src/assets.rs` serves them under `revry/icons/` and gives every other path to the gpui-kit `Assets`.
 

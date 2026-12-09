@@ -255,7 +255,7 @@ Create `FAQ.md` at repo root covering:
 Execute milestones sequentially. Before starting each milestone, Antigravity writes a brief task plan and assigns subtasks to Claude CLI workers (`Opus 5.5` / `Sonnet 5.5` / `Haiku 5.5`).
 
 - **M0 — Autonomous Repo Bootstrap & SDE/STE Scaffolding:**
-  - `git init`, `.gitignore` (ignoring `/local/`), `rust-toolchain.toml` (`>= 1.92.0`), `local/` dir, Cargo workspace (`crates/revry-*`, including `revry-cli`), GitHub Actions CI (`fmt`, `clippy`, `test`), `README.md`, `FAQ.md`, `CONTRIBUTING.md`, `docs/adr/001-003`, `profiles/gpus/` schema + Volta TU117 / Turing / Ampere / Ada / RDNA1 / RDNA2 / RDNA3 / RDNA4 / QSV TOML profiles.
+  - `git init`, `.gitignore` (ignoring `/local/`), `rust-toolchain.toml` (`>= 1.92.0`), `local/` dir, Cargo workspace (`crates/revry-*`, including `revry-cli`), GitHub Actions CI (`fmt`, `clippy`, `test`), `README.md`, `FAQ.md`, `CONTRIBUTING.md`, docs/adr 001 to 003, `profiles/gpus/` schema + Volta TU117 / Turing / Ampere / Ada / RDNA1 / RDNA2 / RDNA3 / RDNA4 / QSV TOML profiles.
   - Create and push public repo automatically via `gh repo create revry --public --source=. --remote=origin --push`.
 - **M1 — Linux Capture & Hardware Encode Engine (`revry-capture`, `revry-encode`):**
   - Wayland portal (`ashpd`) + PipeWire DMA-BUF capture with mandatory `MemFd`/`MemPtr` SHM fallback and format/modifier diagnostics, X11 fallback, NVENC (with runtime `NV_ENC_CAPS_NUM_MAX_BFRAMES` clamping) & VA-API HEVC/AV1 encoder (with VA-API config attribute probing), RAM circular buffer, CLI smoke test dumping a 60s MKV on signal.
@@ -267,5 +267,5 @@ Execute milestones sequentially. Before starting each milestone, Antigravity wri
   - `gpui-fast` (`default-features = false`), 3 themes, swappable font presets, First-Launch Wizard, 3-Tier Settings, Tabbed Video/Audio editor, Window Composition native video presenter (**Opus 5.5**), `#[gpui_kit::test]` suite (`test-support` dev-dependency).
 - **M5 — Zero-Doc Cloud/NAS & Linux Releases (`revry-cloud`, `packaging/linux`):**
   - Non-interactive managed `rclone` OAuth (`create` → `update --continue`) + obscured NAS passwords + verified/user-supplied Google Drive OAuth credentials + GitHub Actions release pipeline (AppImage/`.deb` via `cargo-packager`, `.rpm` via `cargo-generate-rpm`, Flatpak, AUR).
-- **M6 — Windows V2 Port (`revry-capture`, `revry-audio`, `revry-encode`, `packaging/windows`):**
+- **M6 — Windows V2 Port (`revry-capture`, `revry-audio`, `revry-encode`, packaging/windows):**
   - WGC capture, WASAPI Process Loopback, NVENC/AMF/QSV Windows backend, Win32 message loop for `tray-icon`, dedicated `Revry-Setup-x64.exe` installer + Winget manifest.
