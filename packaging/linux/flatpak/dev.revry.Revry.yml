@@ -23,10 +23,15 @@ finish-args:
   # socket to list and connect to app nodes.
   - --filesystem=xdg-run/pipewire-0
   - --socket=pulseaudio        # save chime
+  # Limit clip storage to ~/Videos/Revry by default. Changing save_dir in
+  # config.toml requires `flatpak override --filesystem=... dev.revry.Revry`
+  # (or Flatseal).
   - --filesystem=xdg-videos/Revry:create
   - --talk-name=org.kde.StatusNotifierWatcher   # tray
   - --talk-name=org.freedesktop.Notifications
 modules:
+  # rclone is not bundled in this Flatpak, so cloud/NAS upload is unavailable
+  # inside the sandbox; Litterbox/Catbox HTTP sharing still works.
   - name: revry
     buildsystem: simple
     build-options:
@@ -53,6 +58,7 @@ modules:
       - type: git
         url: https://github.com/spizganed/revry.git
         tag: v0.1.0
-      # Flathub needs vendored crates: generate with flatpak-cargo-generator.py
-      # into cargo-sources.json from Cargo.lock at release time.
+      # Flathub needs vendored crates: generate cargo-sources.json from
+      # Cargo.lock before running flatpak-builder:
+      #   flatpak-cargo-generator.py Cargo.lock -o packaging/linux/flatpak/cargo-sources.json
       - cargo-sources.json

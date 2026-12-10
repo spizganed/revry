@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: FAQ
+    url: https://github.com/spizganed/revry/blob/main/FAQ.md
+    about: Check common questions about overlays, distros, GPUs, and privacy

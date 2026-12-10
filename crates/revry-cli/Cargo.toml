@@ -15,3 +15,9 @@ path = "src/main.rs"
 [dependencies]
 revry-core.workspace = true
 clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Placeholder table so `cargo generate-rpm --metadata-overwrite` can merge `packaging/linux/rpm.toml`.
+[package.metadata.generate-rpm]

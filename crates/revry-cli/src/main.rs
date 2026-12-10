@@ -6,6 +6,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use revry_core::ipc::{self, Request, Response};
 
+mod doctor;
+
 /// The daemon reads each request at once.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -13,10 +15,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 #[command(name = "revry", version, about = "Control the Revry daemon")]
 struct Cli {
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 enum Cmd {
     /// Save the replay buffer to a clip
     Clip,
@@ -34,12 +36,14 @@ enum Cmd {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
         target: u32,
     },
+    /// Print a paste-ready system and environment report
+    Doctor,
     /// Open the GUI
     Ui,
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    match run(Cli::parse().command.unwrap_or(Cmd::Ui)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("revry: {msg}");
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
 fn run(cmd: Cmd) -> Result<(), String> {
     let req = match cmd {
         Cmd::Ui => return spawn_ui(),
+        Cmd::Doctor => return doctor::run(),
         Cmd::Clip => Request::Clip,
         Cmd::Status => Request::Status,
         Cmd::Pause => Request::Pause,
@@ -143,5 +148,15 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn no_subcommand_defaults_to_ui() {
+        let cli = Cli::try_parse_from(["revry"]).unwrap();
+        assert_eq!(cli.command, None);
+        assert_eq!(cli.command.unwrap_or(Cmd::Ui), Cmd::Ui);
+
+        let doctor = Cli::try_parse_from(["revry", "doctor"]).unwrap();
+        assert_eq!(doctor.command, Some(Cmd::Doctor));
     }
 }

@@ -42,14 +42,20 @@ Revry keeps the last minutes of your screen in a ring buffer in RAM. You press a
 
 ## Install
 
-Revry has no released packages yet. Build it from source.
+Download packages for `v0.1.0` from [GitHub Releases](https://github.com/spizganed/revry/releases/latest) (verify with `SHA256SUMS`):
 
-The packaging files are in `packaging/linux/`. They cover AppImage, `.deb`, `.rpm`, Flatpak and two AUR packages (`revry-bin` and `revry-git`).
+- **AppImage** (`Revry-0.1.0-x86_64.AppImage`): `chmod +x Revry-0.1.0-x86_64.AppImage` and run it (or double-click).
+- **Ubuntu 26.04 / Debian** (`.deb`): `sudo apt install ./revry_0.1.0_amd64.deb`
+- **Fedora 43+** (`.rpm`): `sudo dnf install ./revry-0.1.0-1.x86_64.rpm`
+- **Arch / CachyOS (AUR)**: install `revry-bin` (prebuilt) or `revry-git` (source) from `packaging/linux/aur/` or your AUR helper.
+- **Tarball** (`revry-0.1.0-x86_64-linux.tar.gz`): extract `revry`, `revry-daemon`, and `revry-ui` into one folder on your `PATH` (for example `~/.local/bin` or `/usr/local/bin`). If you install `revry-daemon.service` to `~/.config/systemd/user/`, update `ExecStart=/usr/bin/revry-daemon` to match where you placed `revry-daemon`.
+
+A Flatpak manifest is in `packaging/linux/flatpak/` (requires generating `cargo-sources.json` from `Cargo.lock`). Inside the Flatpak sandbox, `rclone` is not bundled (Litterbox/Catbox HTTP sharing still works) and `save_dir` is limited to `~/Videos/Revry` unless granted via `flatpak override --filesystem=... dev.revry.Revry`.
 
 Revry needs FFmpeg 8 (`libavcodec` 62). The packages that Revry needs at run time:
 
-- Ubuntu 26.04: `libavcodec62`, `libavformat62`, `libswscale9`, `libpipewire-0.3-0t64`, `libva2`, `xdg-desktop-portal`. Add `rclone` for upload.
-- Arch and CachyOS: `ffmpeg` (8 or newer), `pipewire`, `libva`, `xdg-desktop-portal`. Add `rclone` for upload.
+- Ubuntu 26.04: `libavcodec62`, `libavformat62`, `libavfilter11`, `libavutil60`, `libswscale9`, `libswresample6`, `libpipewire-0.3-0t64`, `libasound2t64`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcb1`, `libva2`, `libdrm2`, `libfontconfig1`, `libfreetype6`, `libwayland-client0`, `xdg-desktop-portal`. Add `rclone` for upload.
+- Arch and CachyOS: `ffmpeg` (8 or newer), `pipewire`, `libva`, `libxkbcommon`, `libxkbcommon-x11`, `xdg-desktop-portal`. Add `rclone` for upload.
 
 ## Build from source
 
@@ -87,7 +93,8 @@ revry status                     # show the daemon status
 revry pause                      # stop buffering
 revry resume                     # start buffering again
 revry shrink clip.mkv --target 25   # shrink a clip to 25 MB or less
-revry ui                         # open the desktop app
+revry doctor                        # print a paste-ready system report
+revry ui                            # open the desktop app
 ```
 
 Some compositors have no `GlobalShortcuts` portal. In that case, bind `revry clip` to a key in the compositor.
@@ -102,7 +109,8 @@ container = "mkv"          # or "mp4"
 audio_split = true
 save_cue = true
 notify = false
-buffer_seconds = 120
+# profile = "turing"       # optional: override auto-detected GPU profile generation
+# buffer_seconds = 120     # optional: defaults to the GPU profile's recommended length
 
 [capture]
 mode = "desktop"           # or "allowlist" with apps = ["game"], or "manual"
@@ -110,14 +118,21 @@ monitor = "active"
 
 [hotkey]
 save_clip = "Alt+F10"
+# evdev = false            # optional: opt-in /dev/input/event* fallback
 
 [encode]
+# Omitted keys inherit from the resolved GPU profile.
 codec = "hevc"             # h264, hevc or av1
-rate_control = "vbr"
+rate_control = "vbr"       # cqp, vbr or cbr
 bitrate_kbps = 40000
+# quality = 24             # CQP value or VBR target quality (lower is better)
+# preset = "p4"            # NVENC preset p1..p7 (ignored by VA-API)
+# b_frames = 2
+# keyframe_interval_sec = 2
+# fps = 60
 ```
 
-The GPU profiles in `profiles/gpus/` set the encoder defaults. The `[encode]` table replaces single values.
+The GPU profiles in `profiles/gpus/` set the defaults for `buffer_seconds` and `[encode]`. Any key you omit inherits from the resolved profile; keys you set override it.
 
 ## Contributing
 

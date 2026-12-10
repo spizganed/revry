@@ -22,3 +22,6 @@ assets = [
   { source = "assets/icons/hicolor/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/revry.png", mode = "644" },
   { source = "packaging/linux/revry-daemon.service", dest = "/usr/lib/systemd/user/revry-daemon.service", mode = "644" },
 ]
+
+[package.metadata.generate-rpm.requires]
+xdg-desktop-portal = "*"

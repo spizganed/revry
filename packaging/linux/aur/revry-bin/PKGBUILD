@@ -6,7 +6,7 @@ pkgdesc='Instant replay clips with hardware encoding (prebuilt release)'
 arch=('x86_64')
 url='https://github.com/spizganed/revry'
 license=('MIT')
-depends=('ffmpeg>=8' 'pipewire' 'libva' 'xdg-desktop-portal')
+depends=('ffmpeg>=8' 'pipewire' 'libva' 'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal')
 optdepends=('rclone: upload to cloud or NAS')
 provides=('revry')
 conflicts=('revry' 'revry-git')

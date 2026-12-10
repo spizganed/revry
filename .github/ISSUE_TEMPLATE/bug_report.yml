@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a crash, capture issue, or unexpected behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `revry doctor` in a terminal and paste its output below. It includes your distro, GPU, encoder, PipeWire, and portal versions without personal data.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`revry doctor` output"
+      description: Paste the full output of `revry doctor`.
+      placeholder: |
+        ```text
+        Revry: 0.1.0
+        ...
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce this?
+      placeholder: |
+        1. Start revry-daemon
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: Relevant `revry-daemon` or `revry-ui` output (check for personal paths before pasting).
+      render: text

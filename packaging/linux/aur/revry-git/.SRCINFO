@@ -1,0 +1,25 @@
+pkgbase = revry-git
+	pkgdesc = Instant replay clips with hardware encoding (git build)
+	pkgver = 0.1.0.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/spizganed/revry
+	arch = x86_64
+	license = MIT
+	makedepends = git
+	makedepends = rust>=1.100
+	makedepends = clang
+	makedepends = pkgconf
+	depends = ffmpeg>=8
+	depends = pipewire
+	depends = libva
+	depends = libxkbcommon
+	depends = libxkbcommon-x11
+	depends = xdg-desktop-portal
+	optdepends = rclone: upload to cloud or NAS
+	provides = revry
+	conflicts = revry
+	conflicts = revry-bin
+	source = revry-git::git+https://github.com/spizganed/revry.git
+	sha256sums = SKIP
+
+pkgname = revry-git
