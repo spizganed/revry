@@ -1,6 +1,6 @@
 //! Upload: the popover in the action strip and the upload job. The
 //! popover lists the connected remotes; a pick uploads the open clip into
-//! the Revry folder of the remote, with progress and Cancel in the strip.
+//! the `revry` folder of the remote, with progress and Cancel in the strip.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

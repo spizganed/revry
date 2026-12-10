@@ -12,7 +12,7 @@ use revry_cloud::{
 };
 
 /// Uploads go into this folder of the remote.
-pub const UPLOAD_FOLDER: &str = "Revry";
+pub const UPLOAD_FOLDER: &str = "revry";
 /// Limit of the NAS connection test.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
