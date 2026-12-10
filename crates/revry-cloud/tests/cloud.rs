@@ -9,6 +9,16 @@ use revry_cloud::{
     Rclone, parse_progress_line, remote_label,
 };
 
+/// Tests that write a fake rclone script run one at a time. A test that
+/// forks while another test writes a script lets the child hold the write
+/// handle until its exec, and the exec of the script then fails with
+/// ETXTBSY ("Text file busy").
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn fake() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-rclone.sh")
 }
@@ -25,6 +35,7 @@ fn calls(dir: &tempfile::TempDir) -> String {
 
 #[test]
 fn config_file_is_private() {
+    let _serial = serial();
     let (_d, rc) = setup();
     let mode = fs::metadata(rc.config_file()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
@@ -32,6 +43,7 @@ fn config_file_is_private() {
 
 #[test]
 fn oauth_dropbox_walks_state_machine_and_exposes_url() {
+    let _serial = serial();
     let (d, rc) = setup();
     let mut urls = Vec::new();
     let remote = rc
@@ -52,6 +64,7 @@ fn oauth_dropbox_walks_state_machine_and_exposes_url() {
 
 #[test]
 fn oauth_onedrive_answers_follow_up_question_with_default() {
+    let _serial = serial();
     let (d, rc) = setup();
     rc.connect_oauth(
         OAuthProvider::OneDrive,
@@ -64,6 +77,7 @@ fn oauth_onedrive_answers_follow_up_question_with_default() {
 
 #[test]
 fn drive_without_credentials_is_a_clear_error() {
+    let _serial = serial();
     let (d, rc) = setup();
     let err = rc
         .connect_oauth(
@@ -79,6 +93,7 @@ fn drive_without_credentials_is_a_clear_error() {
 
 #[test]
 fn drive_with_credentials_passes_them_to_create() {
+    let _serial = serial();
     let (d, rc) = setup();
     let creds = OAuthCredentials {
         client_id: Some("my-id".into()),
@@ -104,6 +119,7 @@ fn drive_with_credentials_passes_them_to_create() {
 
 #[test]
 fn oauth_timeout_kills_nothing_when_fast_enough() {
+    let _serial = serial();
     let (_d, rc) = setup();
     let rc = rc.with_oauth_timeout(Duration::from_secs(10));
     assert!(
@@ -118,6 +134,7 @@ fn oauth_timeout_kills_nothing_when_fast_enough() {
 
 #[test]
 fn question_answers() {
+    let _serial = serial();
     let q = Question::parse(
         r#"{"State":"s","Option":{"Name":"config_is_local","DefaultStr":"true"},"Error":"","Result":""}"#,
     )
@@ -139,6 +156,7 @@ fn question_answers() {
 
 #[test]
 fn sftp_password_is_obscured_and_never_plain() {
+    let _serial = serial();
     let (d, rc) = setup();
     let form = NasForm {
         kind: NasKind::Sftp,
@@ -169,6 +187,7 @@ fn sftp_password_is_obscured_and_never_plain() {
 
 #[test]
 fn sftp_key_file_skips_obscure() {
+    let _serial = serial();
     let (d, rc) = setup();
     let form = NasForm {
         kind: NasKind::Sftp,
@@ -186,6 +205,7 @@ fn sftp_key_file_skips_obscure() {
 
 #[test]
 fn webdav_smb_and_s3_params() {
+    let _serial = serial();
     let (d, rc) = setup();
     let mk = |kind, host: &str| NasForm {
         kind,
@@ -212,6 +232,7 @@ fn webdav_smb_and_s3_params() {
 
 #[test]
 fn test_connection_ok_and_fail() {
+    let _serial = serial();
     let (_d, rc) = setup();
     rc.test_connection("revry_sftp", "clips", Duration::from_secs(5))
         .unwrap();
@@ -229,6 +250,7 @@ fn test_connection_ok_and_fail() {
 
 #[test]
 fn upload_reports_progress() {
+    let _serial = serial();
     let (d, rc) = setup();
     let file = d.path().join("clip.mkv");
     fs::write(&file, b"x").unwrap();
@@ -251,6 +273,7 @@ fn upload_reports_progress() {
 
 #[test]
 fn upload_failure_reports_rclone_error() {
+    let _serial = serial();
     let (d, rc) = setup();
     let file = d.path().join("fail.mkv");
     fs::write(&file, b"x").unwrap();
@@ -262,6 +285,7 @@ fn upload_failure_reports_rclone_error() {
 
 #[test]
 fn progress_line_parsing() {
+    let _serial = serial();
     assert!(parse_progress_line("not json").is_none());
     assert!(parse_progress_line(r#"{"level":"info","msg":"x"}"#).is_none());
     let p = parse_progress_line(r#"{"stats":{"bytes":10,"totalBytes":40,"speed":5.5,"eta":null}}"#)
@@ -274,6 +298,7 @@ fn progress_line_parsing() {
 
 #[test]
 fn remotes_list_add_and_remove() {
+    let _serial = serial();
     let (_d, rc) = setup();
     assert!(rc.list_remotes().unwrap().is_empty());
     rc.connect_oauth(
@@ -297,6 +322,7 @@ fn remotes_list_add_and_remove() {
 
 #[test]
 fn upload_cancel_kills_the_child() {
+    let _serial = serial();
     let (d, rc) = setup();
     let file = d.path().join("slow.mkv");
     fs::write(&file, b"x").unwrap();
@@ -329,6 +355,7 @@ fn upload_cancel_kills_the_child() {
 
 #[test]
 fn remote_labels() {
+    let _serial = serial();
     assert_eq!(remote_label("revry_drive"), "Google Drive");
     assert_eq!(remote_label("revry_dropbox"), "Dropbox");
     assert_eq!(remote_label("revry_onedrive"), "OneDrive");
@@ -382,6 +409,7 @@ fn fake_host(status: u16, reply: &'static str) -> (String, std::thread::JoinHand
 
 #[test]
 fn share_posts_multipart_and_returns_the_link() {
+    let _serial = serial();
     use revry_cloud::{Expiry, ShareHost, ShareHosts};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("clip.mp4");
@@ -413,6 +441,7 @@ fn share_posts_multipart_and_returns_the_link() {
 
 #[test]
 fn share_reports_a_host_refusal_and_a_cancel() {
+    let _serial = serial();
     use revry_cloud::{ShareHost, ShareHosts};
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("clip.mp4");
@@ -454,6 +483,7 @@ fn share_reports_a_host_refusal_and_a_cancel() {
 #[test]
 #[ignore = "uses the network"]
 fn share_real_litterbox() {
+    let _serial = serial();
     use revry_cloud::{Expiry, ShareHost, ShareHosts};
     let file = std::env::var("REVRY_SHARE_FILE").expect("set REVRY_SHARE_FILE");
     let link = revry_cloud::share(
@@ -476,6 +506,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 #[test]
 fn rejects_invalid_remote_names_and_allows_dash_filename() {
+    let _serial = serial();
     let (d, rc) = setup();
     let dash_file = d.path().join("-clip.mkv");
     fs::write(&dash_file, b"x").unwrap();
@@ -506,6 +537,7 @@ fn rejects_invalid_remote_names_and_allows_dash_filename() {
 
 #[test]
 fn upload_survives_non_utf8_stderr() {
+    let _serial = serial();
     let (d, rc) = setup();
     let file = d.path().join("nonutf8.mkv");
     fs::write(&file, b"x").unwrap();
@@ -524,6 +556,7 @@ fn upload_survives_non_utf8_stderr() {
 
 #[test]
 fn oauth_survives_non_utf8_stderr() {
+    let _serial = serial();
     let d = tempfile::tempdir().unwrap();
     let bin = write_script(
         d.path(),
@@ -549,6 +582,7 @@ echo '{"State":"","Option":null,"Error":"","Result":""}'
 
 #[test]
 fn oauth_and_nas_preserve_existing_remote_on_failure() {
+    let _serial = serial();
     let d = tempfile::tempdir().unwrap();
     let cfg_path = d.path().join("revry/rclone.conf");
     let rc_ok = Rclone::new(fake(), &cfg_path).unwrap();
@@ -600,6 +634,7 @@ exit 1
 
 #[test]
 fn oauth_nonzero_exit_with_empty_json_fails() {
+    let _serial = serial();
     let d = tempfile::tempdir().unwrap();
     let bin = write_script(
         d.path(),
@@ -629,6 +664,7 @@ exit 1
 
 #[test]
 fn share_rejects_redirects_and_directories() {
+    let _serial = serial();
     use revry_cloud::{ShareHost, ShareHosts};
     let dir = tempfile::tempdir().unwrap();
     let err = revry_cloud::share(
