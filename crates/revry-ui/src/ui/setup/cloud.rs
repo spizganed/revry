@@ -301,6 +301,7 @@ impl CloudPanel {
                 .child(note("Reading the connected providers", look))
                 .into_any_element(),
             Remotes::Failed(e) => v_flex()
+                .items_start()
                 .gap(space::SM)
                 .child(error_line("remotes-error", e.clone(), look))
                 .child(

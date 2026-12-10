@@ -229,6 +229,9 @@ pub fn recommended_button(
                 .active(look.c(|p| p.recommended_hover))
                 .shadow(false),
         )
+        // The custom variant fills at rest with a 20 % tint of `color`.
+        // The text colour is for the full fill, so set the fill here.
+        .bg(look.c(|p| p.recommended))
         .tooltip(tooltip)
 }
 
@@ -266,7 +269,16 @@ pub fn field_row(
                     )
                 }),
         )
-        .child(div().flex_1().min_w_0().child(control))
+        // Controls keep their own width: a segment track or a button does
+        // not stretch to the row. A control that fills the row sets
+        // `w_full` itself.
+        .child(
+            gpui_kit::component::v_flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .child(control),
+        )
 }
 
 /// A muted note line.

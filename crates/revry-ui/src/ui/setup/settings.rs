@@ -537,8 +537,9 @@ impl Setup {
                     .small()
                     .ghost()
                     .w_full()
-                    .justify_start()
-                    .label(c.label())
+                    // The Button centres its label. A child that fills the
+                    // button keeps the nav text at the leading edge.
+                    .child(div().flex_1().child(c.label()))
                     .tooltip(Self::category_lead(c))
                     .selected(selected)
                     .when(selected, |b| b.bg(look.c(|p| p.selected)))
@@ -557,8 +558,7 @@ impl Setup {
                     .small()
                     .ghost()
                     .w_full()
-                    .justify_start()
-                    .label("Run setup again")
+                    .child(div().flex_1().child("Run setup again"))
                     .tooltip("Open the first-launch setup with your current settings")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SetupEvent::RunWizard))),
             );
