@@ -25,10 +25,11 @@ Revry keeps the last minutes of your screen in a ring buffer in RAM. You press a
 - Per-app audio tracks: Game, Comms, Mic and Background.
 - MKV clips by default. Fragmented MP4 is an option.
 - Lossless video trim with stream copy. Save mixes the audio tracks, at the levels you set, into one "Mix" track.
-- Shrink to a target size, with presets for 10, 25 and 50 MB and a custom size. The result is H.264 with one mixed audio track, so it plays in Discord, browsers and phones.
+- Shrink to a target size: presets for the Discord limits (20 MB free, 50 MB Nitro Basic, 500 MB Nitro) and a custom size. The result is H.264 with one mixed audio track, so it plays in Discord, browsers and phones.
 - Clip library with thumbnails and a player.
 - First-launch wizard and a settings page.
 - Upload to your own cloud or NAS through `rclone`.
+- Share a link: Litterbox (1 h to 72 h, up to 1 GB) or Catbox (permanent, up to 200 MB). No account.
 - Tray icon, global hotkey and a save sound. No in-game overlay.
 - Three themes.
 

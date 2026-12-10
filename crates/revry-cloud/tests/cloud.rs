@@ -314,3 +314,129 @@ fn remote_labels() {
     assert_eq!(OAuthProvider::OneDrive.label(), "OneDrive");
     assert_eq!(NasKind::ALL.len(), 4);
 }
+
+/// A one-shot fake link host on 127.0.0.1. It takes one request, answers
+/// `reply` and returns the request bytes.
+fn fake_host(status: u16, reply: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api.php", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = conn.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&req).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text
+                    .to_lowercase()
+                    .split("content-length: ")
+                    .nth(1)
+                    .and_then(|r| r.split("\r\n").next()?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let _ = write!(
+            conn,
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        req
+    });
+    (url, handle)
+}
+
+#[test]
+fn share_posts_multipart_and_returns_the_link() {
+    use revry_cloud::{Expiry, ShareHost, ShareHosts};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("clip.mp4");
+    fs::write(&file, b"VIDEOBYTES").unwrap();
+    let (url, server) = fake_host(200, "https://litter.catbox.moe/ab12.mp4\n");
+    let hosts = ShareHosts {
+        litterbox: url,
+        ..Default::default()
+    };
+    let mut last = None;
+    let link = revry_cloud::share(
+        &hosts,
+        ShareHost::Litterbox(Expiry::Hour1),
+        &file,
+        &mut |p| last = Some(p),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(link, "https://litter.catbox.moe/ab12.mp4");
+    let last = last.unwrap();
+    assert_eq!((last.bytes, last.percent()), (10, 100));
+    let req = String::from_utf8(server.join().unwrap()).unwrap();
+    assert!(req.starts_with("POST /api.php"));
+    assert!(req.contains("multipart/form-data; boundary="));
+    assert!(req.contains("name=\"time\"\r\n\r\n1h\r\n"));
+    assert!(req.contains("name=\"fileToUpload\"; filename=\"clip.mp4\""));
+    assert!(req.contains("\r\n\r\nVIDEOBYTES\r\n--"));
+}
+
+#[test]
+fn share_reports_a_host_refusal_and_a_cancel() {
+    use revry_cloud::{ShareHost, ShareHosts};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("clip.mp4");
+    fs::write(&file, b"x").unwrap();
+    let (url, server) = fake_host(412, "No file");
+    let hosts = ShareHosts {
+        catbox: url,
+        ..Default::default()
+    };
+    let err = revry_cloud::share(
+        &hosts,
+        ShareHost::Catbox,
+        &file,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("HTTP 412"), "{err}");
+    // A cancel before the body ends the call with `Cancelled`.
+    let (url, _server) = fake_host(200, "https://x.y/a");
+    let hosts = ShareHosts {
+        catbox: url,
+        ..Default::default()
+    };
+    let err = revry_cloud::share(
+        &hosts,
+        ShareHost::Catbox,
+        &file,
+        &mut |_| {},
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(matches!(err, CloudError::Cancelled));
+}
+
+/// Manual check against the real Litterbox: `REVRY_SHARE_FILE=<file> cargo test
+/// -p revry-cloud --test cloud share_real -- --ignored --nocapture`.
+#[test]
+#[ignore = "uses the network"]
+fn share_real_litterbox() {
+    use revry_cloud::{Expiry, ShareHost, ShareHosts};
+    let file = std::env::var("REVRY_SHARE_FILE").expect("set REVRY_SHARE_FILE");
+    let link = revry_cloud::share(
+        &ShareHosts::default(),
+        ShareHost::Litterbox(Expiry::Hour1),
+        Path::new(&file),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    println!("LINK {link}");
+}

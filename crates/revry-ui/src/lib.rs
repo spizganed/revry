@@ -14,6 +14,7 @@ pub mod library;
 pub mod media;
 pub mod prefs;
 pub mod pwapps;
+pub mod running;
 pub mod setup;
 pub mod thumbs;
 pub mod tokens;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Real desktop test: full-screen YouTube in Firefox, the release daemon
-# records the desktop, then one clip and 3 Shrink sizes.
+# records the desktop, then one clip and the 3 Shrink sizes of the Discord limits.
 # Usage: tools/desktop-test.sh [seconds of video before the clip, default 75]
 # It opens a new window in your running Firefox and closes it at the end.
 # Needs: a KDE or other Wayland session with a saved portal restore token
@@ -103,7 +103,7 @@ CLIP=$("$BIN/revry" clip 2>&1 | tail -1)
 echo "clip: $CLIP" | tee -a $D/result.txt
 sleep 2
 SRC=$(ls -t $D/clips/*.mkv | head -1)
-for mb in 10 25 50; do
+for mb in 20 50 500; do
   # The daemon logs "shrink: <output> (<N> bytes, ...)" when a job ends.
   done_before=$(grep -c "shrink: .*bytes" $D/daemon.log)
   start=$(date +%s)

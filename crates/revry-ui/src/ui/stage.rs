@@ -79,6 +79,8 @@ pub struct StageClip {
     pub path: PathBuf,
     pub title: SharedString,
     pub detail: SharedString,
+    /// File size, for the Shrink presets that the clip already fits.
+    pub bytes: u64,
 }
 
 /// A new clip file from Save or Shrink. The app scans the folder again and
@@ -207,6 +209,7 @@ pub struct Stage {
     cloud: CloudPaths,
     upload_open: bool,
     remotes: UploadRemotes,
+    share_expiry: revry_cloud::Expiry,
     /// Counters that key the reveal animations: each new editor, tab
     /// change and job replays its fade.
     editor_seq: u64,
@@ -258,6 +261,7 @@ impl Stage {
             cloud,
             upload_open: false,
             remotes: UploadRemotes::Loading,
+            share_expiry: revry_cloud::Expiry::Hours24,
             editor_seq: 0,
             tab_seq: 0,
             job_seq: 0,

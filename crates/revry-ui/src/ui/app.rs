@@ -548,6 +548,7 @@ impl RevryApp {
             path: clip.path.clone(),
             title: clip.title.clone().into(),
             detail: detail_line(clip, duration).into(),
+            bytes: clip.bytes,
         }
     }
 

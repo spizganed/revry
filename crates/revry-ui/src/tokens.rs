@@ -308,6 +308,8 @@ pub mod size {
     /// Snackbar and popover widths.
     pub const SNACK_W: Rems = rems(36.);
     pub const POPOVER_W: Rems = rems(19.);
+    /// The list of running apps scrolls above this height.
+    pub const PICKER_H: Rems = rems(18.);
     /// Number field of the custom Shrink size.
     pub const NUMBER_W: Rems = rems(5.);
     /// Width of the wizard card.

@@ -21,7 +21,7 @@ The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0). The build needs
 
 ## Desktop test
 
-`tools/desktop-test.sh` runs the release daemon on a real desktop. It plays 3 YouTube videos full screen in your Firefox, saves a clip, shrinks it to 10, 25 and 50 MB, and writes the results and the daemon CPU, memory and GPU load to `/tmp/revry-desk/`. The first run asks for the screen in the portal dialog.
+`tools/desktop-test.sh` runs the release daemon on a real desktop. It plays 3 YouTube videos full screen in your Firefox, saves a clip, shrinks it to 20, 50 and 500 MB, and writes the results and the daemon CPU, memory and GPU load to `/tmp/revry-desk/`. The first run asks for the screen in the portal dialog.
 
 ## Code style
 

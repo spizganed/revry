@@ -11,6 +11,10 @@ description = "Revry managed rclone bridge: OAuth and NAS remotes, upload."
 [dependencies]
 serde.workspace = true
 serde_json = "1"
+# The ring provider is already in the tree through rustls; ureq's own
+# `rustls` feature would add aws-lc-rs, a C build.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 tempfile.workspace = true

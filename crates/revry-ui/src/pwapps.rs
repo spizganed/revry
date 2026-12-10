@@ -31,6 +31,8 @@ impl Route {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioApp {
     pub name: String,
+    /// The process binary, as PipeWire reports it.
+    pub binary: Option<String>,
     pub route: Route,
 }
 
@@ -84,7 +86,11 @@ pub fn parse(json: &str, split: bool) -> Result<Vec<AudioApp>, String> {
             (Some(t), _) => Route::Track(t),
             (None, _) => continue,
         };
-        apps.push(AudioApp { name, route });
+        apps.push(AudioApp {
+            name,
+            binary: node.binary.clone(),
+            route,
+        });
     }
     apps.sort_by_key(|a| a.name.to_lowercase());
     Ok(apps)

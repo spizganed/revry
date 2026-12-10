@@ -477,17 +477,20 @@ impl Stage {
                 let trimmed = this.trim().is_some_and(|t| !t.is_full());
                 let error = this.shrink_error.clone();
                 let input = this.shrink_input.clone();
-                let presets = SHRINK_PRESETS.map(|mb| {
+                let clip_bytes = this.clip.as_ref().map_or(0, |c| c.bytes);
+                let presets = SHRINK_PRESETS.map(|(tier, mb)| {
                     let stage = stage.clone();
-                    let tip = if mb == 10 {
-                        "Shrink to 10 MB (the Discord limit)".to_string()
-                    } else {
-                        format!("Shrink to {mb} MB")
-                    };
+                    let mut tip = format!("Shrink to {mb} MB, the {tier} upload limit");
+                    if clip_bytes <= u64::from(mb) * 1_000_000 {
+                        tip.push_str(
+                            ". The clip is smaller already. Shrink still makes an H.264 \
+                             copy with one audio track, which Discord can play.",
+                        );
+                    }
                     Button::new(("shrink-preset", mb as usize))
                         .small()
                         .outline()
-                        .label(format!("{mb} MB"))
+                        .label(format!("{tier} {mb} MB"))
                         .tooltip(tip)
                         .on_click(move |_, _, cx| {
                             stage.update(cx, |this, cx| this.start_shrink(mb, cx));

@@ -350,8 +350,10 @@ pub fn dropped_bps(tracks: &[(Option<u64>, TrackMix)]) -> u64 {
         .sum()
 }
 
-/// Shrink sizes of the popover, in MB.
-pub const SHRINK_PRESETS: [u32; 3] = [10, 25, 50];
+/// Shrink sizes of the popover: the Discord upload limits, in MB. Free
+/// accounts have 20 MB, Nitro Basic 50 MB. Nitro has 500 MB or 1 GB
+/// (sources differ), so 500 MB fits both.
+pub const SHRINK_PRESETS: [(&str, u32); 3] = [("Discord", 20), ("Nitro Basic", 50), ("Nitro", 500)];
 /// Range of the custom Shrink size, in MB.
 pub const SHRINK_MIN_MB: u32 = 1;
 pub const SHRINK_MAX_MB: u32 = 4000;

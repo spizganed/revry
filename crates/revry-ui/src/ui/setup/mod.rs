@@ -14,14 +14,16 @@ use std::time::{Duration, Instant};
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
-    Subscription, Task, Window, div,
+    Anchor, AnyElement, AppContext, Context, Div, Entity, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, PathPromptOptions,
+    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Task, Window, div, img,
 };
 use revry_core::ipc::{DaemonInfo, HotkeyBackend, HotkeyInfo};
 use revry_core::{CaptureMode, Config, ContainerKind};
@@ -31,6 +33,7 @@ pub use cloud::CloudPanel;
 use super::widgets::{Segment, error_line, field_row, keycap, note, segmented};
 use crate::cloud::CloudPaths;
 use crate::pwapps::{self, AudioApp};
+use crate::running::{self, RunningApp, ScanRoots};
 use crate::setup::{
     self, Category, GpuReport, Mods, Session, Step, generation_label, vendor_label,
 };
@@ -83,6 +86,13 @@ enum Apps {
     Loading,
     Ready(Vec<AudioApp>),
     Failed(String),
+}
+
+/// The apps in the "Pick a running app" list.
+#[derive(Debug, Clone, PartialEq)]
+enum Running {
+    Loading,
+    Ready(Vec<RunningApp>),
 }
 
 /// The number fields of the Advanced drawer of Recording.
@@ -206,6 +216,11 @@ pub struct Setup {
     info: Option<DaemonInfo>,
     daemon_running: bool,
     apps: Apps,
+    /// The picker of running apps (Specific apps mode).
+    picker_open: bool,
+    running: Running,
+    /// Scans `/proc` while the picker is open. Dropping it stops the scan.
+    scan_task: Option<Task<()>>,
     inputs: Inputs,
     /// The user picked Custom for the replay length or the frame rate. The
     /// field stays while the value equals a preset.
@@ -310,6 +325,9 @@ impl Setup {
             } else {
                 Apps::Ready(Vec::new())
             },
+            picker_open: false,
+            running: Running::Loading,
+            scan_task: None,
             inputs: Inputs::default(),
             custom_buffer: false,
             custom_fps: false,
@@ -374,6 +392,62 @@ impl Setup {
     pub fn set_apps(&mut self, apps: Vec<AudioApp>, cx: &mut Context<Self>) {
         self.apps = Apps::Ready(apps);
         cx.notify();
+    }
+
+    /// Set the running apps of the picker (tests).
+    pub fn set_running(&mut self, apps: Vec<RunningApp>, cx: &mut Context<Self>) {
+        self.running = Running::Ready(apps);
+        cx.notify();
+    }
+
+    pub fn is_picker_open(&self) -> bool {
+        self.picker_open
+    }
+
+    /// Open or close the picker. While it is open, a task scans `/proc`
+    /// at once and every `APPS_POLL`.
+    fn set_picker_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.picker_open == open {
+            return;
+        }
+        self.picker_open = open;
+        self.scan_task = None;
+        if open {
+            self.running = Running::Loading;
+            self.start_scan(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.opts.background {
+            return;
+        }
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(audio) = this.read_with(cx, |this, _| match &this.apps {
+                    Apps::Ready(list) => list.clone(),
+                    _ => Vec::new(),
+                }) else {
+                    return;
+                };
+                let list = cx
+                    .background_executor()
+                    .spawn(async move { running::scan(&ScanRoots::system(), &audio) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let list = Running::Ready(list);
+                    if this.running != list {
+                        this.running = list;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(APPS_POLL).await;
+            }
+        }));
     }
 
     pub fn set_daemon_running(&mut self, running: bool, cx: &mut Context<Self>) {
@@ -589,6 +663,16 @@ impl Setup {
         }
         self.save_error = None;
         cx.notify();
+    }
+
+    /// Add an app of the picker. The list shows it as added.
+    fn pick_app(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.app_error = None;
+        self.edit(cx, |c| {
+            if let CaptureMode::Allowlist { apps } = &mut c.capture {
+                let _ = setup::add_app(apps, name);
+            }
+        });
     }
 
     fn remove_app(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -877,6 +961,7 @@ impl Setup {
         look: &Look,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let picker = self.picker(look, cx);
         let chips = apps.iter().enumerate().map(|(ix, app)| {
             h_flex()
                 .id(("app-chip", ix))
@@ -905,7 +990,9 @@ impl Setup {
                 .test_support()
         });
         let editor = v_flex()
+            .items_start()
             .gap(space::SM)
+            .child(picker)
             .child(
                 h_flex()
                     .gap(space::SM)
@@ -932,8 +1019,8 @@ impl Setup {
             .map(|el| {
                 if apps.is_empty() {
                     el.child(note(
-                        "No apps yet. Add the process name of each game, as `ps` or the task \
-                         manager shows it.",
+                        "No apps yet. Pick a running app, or type the process name as `ps` \
+                         or the task manager shows it.",
                         look,
                     ))
                 } else {
@@ -952,6 +1039,108 @@ impl Setup {
             editor,
             look,
         )
+    }
+
+    /// The "Pick a running app" button and its popover.
+    fn picker(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let setup = cx.entity();
+        let entity = setup.clone();
+        let look = *look;
+        Popover::new("running-popover")
+            .anchor(Anchor::TopLeft)
+            .trigger(
+                Button::new("pick-app")
+                    .small()
+                    .outline()
+                    .label("Pick a running app")
+                    .dropdown_caret(true)
+                    .tooltip("Choose from the games and apps that run now")
+                    .selected(self.picker_open),
+            )
+            .open(self.picker_open)
+            .on_open_change(move |open, _, cx| {
+                entity.update(cx, |this, cx| this.set_picker_open(*open, cx));
+            })
+            .content(move |_, _, cx| {
+                let this = setup.read(cx);
+                let added: Vec<String> = match &this.draft.capture {
+                    CaptureMode::Allowlist { apps } => {
+                        apps.iter().map(|a| a.to_lowercase()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let body: AnyElement = match &this.running {
+                    Running::Loading => h_flex()
+                        .id("running-loading")
+                        .gap(space::SM)
+                        .child(Spinner::new().xsmall().color(look.c(|p| p.text_muted)))
+                        .child(note("Looking for running apps", &look))
+                        .test_support()
+                        .into_any_element(),
+                    Running::Ready(list) if list.is_empty() => v_flex()
+                        .id("running-empty")
+                        .items_start()
+                        .gap(space::SM)
+                        .child(note(
+                            "No apps found. Start your game, then look again.",
+                            &look,
+                        ))
+                        .child(
+                            Button::new("running-refresh")
+                                .small()
+                                .outline()
+                                .label("Refresh")
+                                .on_click({
+                                    let setup = setup.clone();
+                                    move |_, _, cx| {
+                                        setup.update(cx, |this, cx| {
+                                            this.running = Running::Loading;
+                                            this.start_scan(cx);
+                                            cx.notify();
+                                        })
+                                    }
+                                }),
+                        )
+                        .test_support()
+                        .into_any_element(),
+                    Running::Ready(list) => v_flex()
+                        .id("running-list")
+                        .max_h(size::PICKER_H)
+                        .overflow_y_scroll()
+                        .border_1()
+                        .border_color(look.c(|p| p.border))
+                        .rounded(size::RADIUS)
+                        .children(list.iter().enumerate().map(|(ix, app)| {
+                            let is_added = added.contains(&app.name.to_lowercase());
+                            let setup = setup.clone();
+                            let name = app.name.clone();
+                            running_row(app, ix, is_added, &look).child(
+                                Button::new(("pick-running", ix))
+                                    .xsmall()
+                                    .outline()
+                                    .label(if is_added { "Added" } else { "Add" })
+                                    .disabled(is_added)
+                                    .tooltip(format!("Add {name} to the list"))
+                                    .on_click(move |_, _, cx| {
+                                        setup.update(cx, |this, cx| this.pick_app(&name, cx))
+                                    }),
+                            )
+                        }))
+                        .test_support()
+                        .into_any_element(),
+                };
+                v_flex()
+                    .id("running-content")
+                    .w(size::POPOVER_W)
+                    .gap(space::SM)
+                    .child(
+                        div()
+                            .text_size(text::BODY)
+                            .text_color(look.c(|p| p.text))
+                            .child("Running apps"),
+                    )
+                    .child(body)
+            })
     }
 
     pub(super) fn audio_rows(&self, look: &Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1339,6 +1528,77 @@ impl gpui_kit::Focusable for Setup {
     fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// One row of the picker without its button: icon, title and process
+/// name, and a Game tag.
+fn running_row(app: &RunningApp, ix: usize, added: bool, look: &Look) -> Stateful<Div> {
+    let icon: AnyElement = match &app.icon {
+        Some(path) => img(path.clone())
+            .size(size::TARGET)
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => div()
+            .size(size::TARGET)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(size::RADIUS)
+            .bg(look.c(|p| p.hover))
+            .text_size(text::BODY)
+            .text_color(look.c(|p| p.text_muted))
+            .child(
+                app.title
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_default(),
+            )
+            .into_any_element(),
+    };
+    h_flex()
+        .id(("running-row", ix))
+        .py(space::XS)
+        .px(space::SM)
+        .gap(space::SM)
+        .when(ix > 0, |el| {
+            el.border_t_1().border_color(look.c(|p| p.border))
+        })
+        .child(div().flex_shrink_0().child(icon))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(text::BODY)
+                        .text_color(look.c(|p| p.text))
+                        .child(app.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(look.mono_font())
+                        .text_size(text::DETAIL)
+                        .text_color(look.c(|p| p.text_muted))
+                        .child(app.name.clone()),
+                ),
+        )
+        .when(app.game, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(space::XS)
+                    .border_1()
+                    .border_color(look.c(|p| p.border))
+                    .rounded(size::RADIUS)
+                    .text_size(text::DETAIL)
+                    .text_color(look.c(|p| p.text_muted))
+                    .child("Game"),
+            )
+        })
+        .when(added, |el| el.opacity(0.6))
 }
 
 #[cfg(test)]

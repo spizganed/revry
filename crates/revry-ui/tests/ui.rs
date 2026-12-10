@@ -31,6 +31,7 @@ fn options(save_dir: &Path, cache: &Path) -> AppOptions {
         cloud: revry_ui::cloud::CloudPaths {
             bin: Some(fake_rclone()),
             config: cache.join("config/revry/rclone.conf"),
+            share: Default::default(),
         },
         session: revry_ui::setup::Session::X11,
         save_dir: save_dir.to_path_buf(),
@@ -301,7 +302,14 @@ async fn open_clip(
     cache: &Path,
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<RevryApp>) {
-    let (handle, app) = open(options(dir, cache), cx).await;
+    open_clip_with(options(dir, cache), cx).await
+}
+
+async fn open_clip_with(
+    opts: AppOptions,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<RevryApp>) {
+    let (handle, app) = open(opts, cx).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("down", cx);
@@ -452,9 +460,9 @@ async fn shrink_needs_the_daemon_and_opens_a_popover(cx: &mut TestAppContext) {
         window.press("ctrl-shift-s", cx);
         window.render_frame(cx);
         assert!(window.find("shrink-content").visible());
-        assert!(window.try_find(("shrink-preset", 25usize)).is_some());
+        assert!(window.try_find(("shrink-preset", 50usize)).is_some());
         // The socket has no daemon behind it: the job fails and says so.
-        window.click(("shrink-preset", 10usize), cx);
+        window.click(("shrink-preset", 20usize), cx);
     })
     .unwrap();
     wait_for(cx, handle, &app, "the shrink error", |app, cx| {
@@ -1024,4 +1032,157 @@ async fn f2_renames_the_clip_on_disk(cx: &mut TestAppContext) {
     .unwrap();
     assert!(new.exists() && dir.path().join("bravo.mkv").exists());
     assert_eq!(shown_titles(&app, cx), ["boss fight", "bravo"]);
+}
+
+/// A one-shot fake link host on 127.0.0.1. It takes one request, answers
+/// `reply` and returns the request bytes.
+fn fake_host(status: u16, reply: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api.php", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = conn.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&req).to_string();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text
+                    .to_lowercase()
+                    .split("content-length: ")
+                    .nth(1)
+                    .and_then(|r| r.split("\r\n").next()?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let _ = write!(
+            conn,
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        req
+    });
+    (url, handle)
+}
+
+#[gpui_kit::test]
+async fn share_section_uploads_to_a_host_and_copies_the_link(cx: &mut TestAppContext) {
+    use revry_cloud::Expiry;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    video_clip(&dir.path().join("clip.mkv"), 1);
+    let (url, server) = fake_host(200, "https://litter.catbox.moe/fake1.mkv\n");
+    let mut opts = options(dir.path(), cache.path());
+    opts.cloud.share.litterbox = url;
+    let (handle, app) = open_clip_with(opts, cx).await;
+    let stage = cx.update(|cx| app.read(cx).stage().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-u", cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the popover", |app, cx| {
+        app.stage().read(cx).upload_open()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("share-section").visible());
+        assert!(window.find("share-litterbox").visible());
+        assert!(window.find("share-catbox").visible());
+        // 24 h is the default; 72 h is the fourth choice.
+        assert_eq!(stage.read(cx).share_expiry(), Expiry::Hours24);
+        window.click(("share-time", 3usize), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(stage.read(cx).share_expiry(), Expiry::Hours72);
+        window.click("share-litterbox", cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the share result", |app, cx| {
+        app.stage().read(cx).upload_block().is_none() && !app.stage().read(cx).upload_open()
+    });
+    let link = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(link.as_deref(), Some("https://litter.catbox.moe/fake1.mkv"));
+    let req = String::from_utf8_lossy(&server.join().unwrap()).to_string();
+    assert!(req.contains("name=\"time\"\r\n\r\n72h"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("snack-text").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn running_app_picker_adds_an_app_to_the_allowlist(cx: &mut TestAppContext) {
+    use revry_ui::running::RunningApp;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut opts = options(dir.path(), cache.path());
+    opts.first_launch = true;
+    let (handle, app) = open(opts, cx).await;
+    let setup = setup_of(&app, cx);
+    let fake = |name: &str, title: &str, game: bool| RunningApp {
+        name: name.into(),
+        title: title.into(),
+        icon: None,
+        game,
+        sound: false,
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("capture-mode", 1usize), cx);
+        window.render_frame(cx);
+        window.click("pick-app", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("running-loading").visible());
+        setup.update(cx, |s, cx| {
+            s.set_running(vec![], cx);
+        });
+        window.render_frame(cx);
+        assert!(window.find("running-empty").visible());
+        setup.update(cx, |s, cx| {
+            s.set_running(
+                vec![
+                    fake("cs2", "Counter-Strike 2", true),
+                    fake("firefox", "Firefox", false),
+                ],
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.find("running-list").visible());
+        window.click(("pick-running", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(("pick-running", 0usize)).disabled(), Some(true));
+        assert_ne!(window.find(("pick-running", 1usize)).disabled(), Some(true));
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(
+            setup.read(cx).draft().capture,
+            revry_core::CaptureMode::Allowlist {
+                apps: vec!["cs2".into()]
+            }
+        );
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("app-chip", 0usize)).visible());
+    })
+    .unwrap();
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use revry_cloud::{
     CloudError, NasForm, NasKind, NasSecret, OAuthCredentials, OAuthProvider, Progress, Rclone,
-    remote_label,
+    ShareHost, ShareHosts, remote_label,
 };
 
 /// Uploads go into this folder of the remote.
@@ -23,6 +23,8 @@ pub struct CloudPaths {
     pub bin: Option<PathBuf>,
     /// The Revry-owned `rclone.conf`.
     pub config: PathBuf,
+    /// The link hosts. Tests point them at a local server.
+    pub share: ShareHosts,
 }
 
 impl CloudPaths {
@@ -30,6 +32,7 @@ impl CloudPaths {
         Self {
             bin: None,
             config: revry_cloud::config_path(),
+            share: ShareHosts::default(),
         }
     }
 
@@ -167,6 +170,17 @@ pub fn upload(
         .upload(clip, remote, UPLOAD_FOLDER, on_progress, cancel)
 }
 
+/// Upload a clip to a link host and return the link.
+pub fn share(
+    paths: &CloudPaths,
+    clip: &Path,
+    host: ShareHost,
+    on_progress: &mut dyn FnMut(Progress),
+    cancel: &AtomicBool,
+) -> Result<String, CloudError> {
+    revry_cloud::share(&paths.share, host, clip, on_progress, cancel)
+}
+
 /// The text for an error: what failed and what to do.
 pub fn error_text(e: &CloudError) -> String {
     match e {
@@ -179,6 +193,10 @@ pub fn error_text(e: &CloudError) -> String {
         }
         CloudError::Rclone { message, .. } => {
             format!("rclone: {message}. Check the account or the server, then try again.")
+        }
+        CloudError::Share(m) => {
+            let m = m.trim_end_matches('.');
+            format!("{m}. Check the network, then try again or pick the other host.")
         }
         CloudError::Cancelled => "Upload cancelled. Nothing was kept.".into(),
         other => format!("{other}. Try again."),
@@ -198,6 +216,7 @@ mod tests {
         let paths = CloudPaths {
             bin: Some(bin),
             config: dir.path().join("revry/rclone.conf"),
+            share: ShareHosts::default(),
         };
         (dir, paths)
     }
