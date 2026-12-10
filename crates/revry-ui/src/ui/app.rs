@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -22,10 +23,10 @@ use revry_core::ipc::{DaemonInfo, Request, Response};
 use super::setup::{Mode, Setup, SetupEvent, SetupOptions};
 use super::stage::reveal;
 use super::stage::{EmptyHint, Stage, StageClip, StageEvent};
-use super::widgets::{dot, message};
+use super::widgets::{Segment, dot, error_line, message, segmented};
 use super::*;
 use crate::daemon::{self, DaemonState, FooterAction, Tone};
-use crate::library::{self, Clip, ScanError, detail_line};
+use crate::library::{self, Clip, ScanError, SortKey, detail_line};
 use crate::prefs::Prefs;
 use crate::setup::{Category, Step};
 use crate::thumbs::{self, ClipMeta};
@@ -53,6 +54,13 @@ enum Library {
     Failed(String),
 }
 
+/// A clip title that the user edits.
+struct Rename {
+    path: PathBuf,
+    /// Why the name cannot be used. Shown under the field.
+    error: Option<String>,
+}
+
 pub struct RevryApp {
     opts: AppOptions,
     prefs: Prefs,
@@ -62,6 +70,13 @@ pub struct RevryApp {
     meta: HashMap<PathBuf, ClipMeta>,
     requested: HashSet<PathBuf>,
     selected: Option<PathBuf>,
+    /// The search field and its text. The list shows the clips whose title
+    /// has the text.
+    search: Entity<InputState>,
+    query: String,
+    /// The title field of the clip that is being renamed.
+    rename_input: Entity<InputState>,
+    rename: Option<Rename>,
     list_scroll: UniformListScrollHandle,
     stage: Entity<Stage>,
     daemon: DaemonState,
@@ -80,6 +95,7 @@ pub struct RevryApp {
     _setup_events: Option<gpui_kit::Subscription>,
     _tasks: Vec<Task<()>>,
     _stage_events: gpui_kit::Subscription,
+    _field_events: [gpui_kit::Subscription; 2],
     _focus_lost: gpui_kit::Subscription,
 }
 
@@ -102,6 +118,37 @@ impl RevryApp {
             |this, _, ev: &StageEvent, window, cx| match ev {
                 StageEvent::Created { path, source } => this.on_created(path, source, cx),
                 StageEvent::OpenCloud => this.open_settings(Category::Cloud, window, cx),
+            },
+        );
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search clips (Ctrl+F)"));
+        let search_events = cx.subscribe_in(
+            &search,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    this.query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
+                _ => {}
+            },
+        );
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let rename_events = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    if let Some(r) = this.rename.as_mut()
+                        && r.error.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_rename(matches!(ev, InputEvent::Blur), window, cx)
+                }
+                _ => {}
             },
         );
         let (thumbs, thumb_rx) = async_channel::unbounded::<Clip>();
@@ -169,6 +216,10 @@ impl RevryApp {
             meta: HashMap::new(),
             requested: HashSet::new(),
             selected: None,
+            search,
+            query: String::new(),
+            rename_input,
+            rename: None,
             list_scroll: UniformListScrollHandle::new(),
             stage,
             daemon: if opts.background {
@@ -186,6 +237,7 @@ impl RevryApp {
             _setup_events: None,
             _tasks: tasks,
             _stage_events: stage_events,
+            _field_events: [search_events, rename_events],
             _focus_lost: focus_lost,
             opts,
         };
@@ -204,6 +256,21 @@ impl RevryApp {
 
     pub fn clips(&self) -> &[Clip] {
         &self.clips
+    }
+
+    /// The clips of the list as the user sees them: filtered by the
+    /// search and in the order of the sort.
+    pub fn shown(&self) -> Vec<&Clip> {
+        self.shown_ix()
+            .into_iter()
+            .map(|ix| &self.clips[ix])
+            .collect()
+    }
+
+    fn shown_ix(&self) -> Vec<usize> {
+        library::arrange(&self.clips, self.prefs.sort, &self.query, |c| {
+            self.meta.get(&c.path).and_then(|m| m.duration)
+        })
     }
 
     pub fn selected(&self) -> Option<&Path> {
@@ -519,27 +586,144 @@ impl RevryApp {
         let stage_clip = self.stage_clip(&clip);
         self.stage
             .update(cx, |stage, cx| stage.open(stage_clip, cx));
-        if let Some(ix) = self.clips.iter().position(|c| c.path == clip.path) {
+        let shown = self.shown();
+        if let Some(ix) = shown.iter().position(|c| c.path == clip.path) {
             self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         }
         cx.notify();
     }
 
     fn select_offset(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.clips.is_empty() {
+        let shown = self.shown_ix();
+        if shown.is_empty() {
             return;
         }
         let current = self
             .selected
             .as_ref()
-            .and_then(|sel| self.clips.iter().position(|c| &c.path == sel));
+            .and_then(|sel| shown.iter().position(|&ix| &self.clips[ix].path == sel));
         let next = match current {
             None if delta > 0 => 0,
-            None => self.clips.len() - 1,
-            Some(ix) => ix.saturating_add_signed(delta).min(self.clips.len() - 1),
+            None => shown.len() - 1,
+            Some(ix) => ix.saturating_add_signed(delta).min(shown.len() - 1),
         };
-        let path = self.clips[next].path.clone();
+        let path = self.clips[shown[next]].path.clone();
         self.open_path(&path, cx);
+    }
+
+    /// Enter in the search field: open the first match and go back to the
+    /// list, so the arrow keys work.
+    fn open_first_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(&ix) = self.shown_ix().first() {
+            let path = self.clips[ix].path.clone();
+            self.open_path(&path, cx);
+        }
+        window.focus(&self.focus, cx);
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Main {
+            return;
+        }
+        if self.prefs.sidebar_collapsed {
+            self.toggle_sidebar(cx);
+        }
+        let handle = gpui_kit::Focusable::focus_handle(self.search.read(cx), cx);
+        window.focus(&handle, cx);
+    }
+
+    /// Escape in the search field: clear it and go back to the list.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.query.clear();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn set_sort(&mut self, sort: SortKey, cx: &mut Context<Self>) {
+        self.prefs.sort = sort;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    /// Make the title of `path` a text field with the file stem.
+    fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Main || self.prefs.sidebar_collapsed {
+            return;
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.rename = Some(Rename { path, error: None });
+        self.rename_input.update(cx, |s, cx| {
+            s.set_value(stem, window, cx);
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename.take().is_some() {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Rename the file. A bad name keeps the field open with the reason.
+    /// `blur`: the user left the field. An unchanged name then just closes
+    /// it.
+    fn commit_rename(&mut self, blur: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.rename.as_ref().map(|r| r.path.clone()) else {
+            return;
+        };
+        let name = self.rename_input.read(cx).value().to_string();
+        let result = library::rename_target(&path, &name).and_then(|target| {
+            if target != path {
+                std::fs::rename(&path, &target)
+                    .map_err(|e| format!("Cannot rename the file: {e}."))?;
+            }
+            Ok(target)
+        });
+        match result {
+            Ok(target) => {
+                self.rename = None;
+                if target != path {
+                    self.finish_rename(&path, target, cx);
+                }
+                // A blur comes from a click that already moved the focus.
+                if !blur {
+                    window.focus(&self.focus, cx);
+                }
+                cx.notify();
+            }
+            Err(e) => {
+                if let Some(r) = self.rename.as_mut() {
+                    r.error = Some(e);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// The file moved from `old` to `new`. Keep its facts and its place,
+    /// and open it again in the stage when it was open.
+    fn finish_rename(&mut self, old: &Path, new: PathBuf, cx: &mut Context<Self>) {
+        if let Some(mut meta) = self.meta.remove(old) {
+            meta.path = new.clone();
+            self.meta.insert(new.clone(), meta);
+            self.requested.remove(old);
+            self.requested.insert(new.clone());
+        }
+        let was_open = self.selected.as_deref() == Some(old);
+        if was_open {
+            self.selected = Some(new.clone());
+        }
+        self.rescan(cx);
+        if was_open {
+            self.open_path(&new, cx);
+        }
     }
 
     fn set_look(
@@ -652,25 +836,60 @@ impl RevryApp {
             )
     }
 
-    fn render_list_header(&self, look: &Look) -> impl IntoElement {
-        h_flex()
+    fn render_list_header(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.shown_ix().len();
+        let count = if self.query.trim().is_empty() {
+            self.clips.len().to_string()
+        } else {
+            format!("{shown} of {}", self.clips.len())
+        };
+        let entity = cx.entity();
+        let sort = segmented(
+            "sort",
+            SortKey::ALL
+                .iter()
+                .map(|k| Segment::new(k.label(), format!("Sort by {}: {}", k.label(), k.tooltip())))
+                .collect(),
+            SortKey::ALL.iter().position(|k| *k == self.prefs.sort),
+            size::SORT_W,
+            look,
+            move |ix, _, cx| entity.update(cx, |this, cx| this.set_sort(SortKey::ALL[ix], cx)),
+        );
+        v_flex()
             .id("library-header")
             .flex_shrink_0()
             .px(space::MD)
             .pt(space::MD)
             .pb(space::XS)
             .gap(space::SM)
-            .text_size(text::DETAIL)
-            .text_color(look.c(|p| p.text_muted))
-            .child(div().flex_1().child("All clips"))
-            .when(self.library == Library::Ready, |el| {
+            .child(
+                h_flex()
+                    .gap(space::SM)
+                    .text_size(text::DETAIL)
+                    .text_color(look.c(|p| p.text_muted))
+                    .child(div().flex_1().child("All clips"))
+                    .when(self.library == Library::Ready, |el| {
+                        el.child(
+                            div()
+                                .id("clip-count")
+                                .font_family(look.mono_font())
+                                .child(count)
+                                .test_support(),
+                        )
+                    }),
+            )
+            .when(!self.clips.is_empty(), |el| {
                 el.child(
                     div()
-                        .id("clip-count")
-                        .font_family(look.mono_font())
-                        .child(self.clips.len().to_string())
-                        .test_support(),
+                        .on_action(
+                            cx.listener(|this, _: &Escape, window, cx| {
+                                this.clear_search(window, cx)
+                            }),
+                        )
+                        .child(Input::new(&self.search).id("search-input").small()),
                 )
+                // The control keeps its own width, so its thumb lines up.
+                .child(h_flex().child(sort))
             })
     }
 
@@ -682,9 +901,18 @@ impl RevryApp {
     ) -> Vec<impl IntoElement + use<>> {
         let look = *Look::global(cx);
         let focused = self.focus.is_focused(window);
+        let shown = self.shown_ix();
+        let renaming = self
+            .rename
+            .as_ref()
+            .map(|r| (r.path.clone(), r.error.clone()));
         range
-            .filter_map(|ix| self.clips.get(ix).cloned())
+            .filter_map(|ix| shown.get(ix).map(|&c| self.clips[c].clone()))
             .map(|clip| {
+                let rename_here = renaming
+                    .as_ref()
+                    .filter(|(p, _)| *p == clip.path)
+                    .map(|(_, e)| e.clone());
                 let selected = self.selected.as_ref() == Some(&clip.path);
                 let meta = self.meta.get(&clip.path);
                 let detail = detail_line(&clip, meta.and_then(|m| m.duration));
@@ -710,8 +938,37 @@ impl RevryApp {
                             .when(selected, |el| el.bg(look.c(|p| p.selected)))
                             .when(!selected, |el| el.hover(|s| s.bg(look.c(|p| p.hover))))
                             .child(thumb_box(thumb, &look))
-                            .child(
-                                v_flex()
+                            .child(match rename_here {
+                                Some(error) => v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(space::XXS)
+                                    .child(
+                                        div()
+                                            .on_action(cx.listener(
+                                                |this, _: &Escape, window, cx| {
+                                                    this.cancel_rename(window, cx)
+                                                },
+                                            ))
+                                            .child(
+                                                Input::new(&self.rename_input)
+                                                    .id("rename-input")
+                                                    .small(),
+                                            ),
+                                    )
+                                    .child(match error {
+                                        Some(e) => error_line("rename-error", e, &look)
+                                            .test_support()
+                                            .into_any_element(),
+                                        None => div()
+                                            .truncate()
+                                            .font_family(look.mono_font())
+                                            .text_size(text::DETAIL)
+                                            .text_color(look.c(|p| p.text_muted))
+                                            .child(detail)
+                                            .into_any_element(),
+                                    }),
+                                None => v_flex()
                                     .flex_1()
                                     .min_w_0()
                                     .gap(space::XXS)
@@ -731,18 +988,29 @@ impl RevryApp {
                                             .text_color(look.c(|p| p.text_muted))
                                             .child(detail),
                                     ),
-                            ),
+                            }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus, cx);
-                        this.open_path(&path, cx);
-                    }))
+                    .on_click(
+                        cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                            if this.rename.as_ref().is_some_and(|r| r.path == path) {
+                                // A click in the title field is not a row click.
+                                return;
+                            }
+                            this.commit_rename(true, window, cx);
+                            window.focus(&this.focus, cx);
+                            this.open_path(&path, cx);
+                            if ev.click_count() >= 2 {
+                                this.start_rename(path.clone(), window, cx);
+                            }
+                        }),
+                    )
                     .test_support()
             })
             .collect()
     }
 
     fn render_library(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.shown_ix();
         let body = match &self.library {
             Library::Loading => div()
                 .id("library-loading")
@@ -786,9 +1054,30 @@ impl RevryApp {
                     .test_support()
                     .into_any_element()
             }
+            Library::Ready if shown.is_empty() => v_flex()
+                .id("library-no-match")
+                .flex_1()
+                .p(space::LG)
+                .gap(space::SM)
+                .items_start()
+                .text_size(text::BODY)
+                .text_color(look.c(|p| p.text_muted))
+                .child(div().text_color(look.c(|p| p.text)).child(format!(
+                    "No clip matches \u{201c}{}\u{201d}.",
+                    self.query.trim()
+                )))
+                .child(
+                    Button::new("search-clear")
+                        .small()
+                        .outline()
+                        .label("Clear search")
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                )
+                .test_support()
+                .into_any_element(),
             _ => uniform_list(
                 "clip-list",
-                self.clips.len(),
+                shown.len(),
                 cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)),
             )
             .track_scroll(&self.list_scroll)
@@ -799,7 +1088,7 @@ impl RevryApp {
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(self.render_list_header(look))
+            .child(self.render_list_header(look, cx))
             .child(body)
     }
 
@@ -1056,6 +1345,7 @@ impl RevryApp {
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.screen {
+            Screen::Main if self.rename.is_some() => self.cancel_rename(window, cx),
             Screen::Main => self.stage.update(cx, |s, cx| s.dismiss(cx)),
             Screen::Settings => {
                 let recording = self
@@ -1177,6 +1467,14 @@ impl Render for RevryApp {
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
                 if this.screen == Screen::Main {
                     this.select_offset(1, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RenameClip, window, cx| {
+                if let Some(path) = this.selected.clone() {
+                    this.start_rename(path, window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {

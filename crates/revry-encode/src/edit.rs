@@ -1,10 +1,9 @@
 //! Clip editor export: trim and per-track audio gain in one pass.
 //!
-//! Video and unchanged audio tracks are stream copies. A muted track is
-//! left out. A track with another gain goes through the decoder, a gain
-//! stage and the Opus encoder. The packet selection is the one of `remux`
-//! (`mux::Selector`), so a result without gain edits matches `remux` with
-//! `range_ns` and `drop_streams`.
+//! Video and other non-audio tracks are stream copies. The audio tracks
+//! that are not muted go through the decoder, their gain and `Mixer` into
+//! one Opus track titled "Mix". The packet selection is the one of `remux`
+//! (`mux::Selector`).
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -12,32 +11,27 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ff::format::Sample;
-use ff::format::sample::Type as SampleType;
-use ff::software::resampling;
-use ff::{ChannelLayout, Rational, Rescale, codec, decoder, format, frame, media};
+use ff::{Rational, Rescale, format, media};
 use ffmpeg_next as ff;
 
-use crate::audio::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder, DEFAULT_AUDIO_BITRATE};
+use crate::audio::DEFAULT_AUDIO_BITRATE;
 use crate::frame::{EncodedPacket, TIME_BASE_DEN};
+use crate::mix::Mixer;
 use crate::mux::{
-    Container, DtsFill, Pick, Selector, add_copy_stream, copied_metadata, open_output, to_ns,
-    write_remuxed,
+    Container, DtsFill, Pick, Selector, add_copy_stream, copied_metadata, open_output,
+    stream_metadata, to_ns, write_remuxed,
 };
 use crate::{EncodeError, init};
 
-/// Lowest bitrate of a re-encoded track in bit/s.
-const MIN_BITRATE: u32 = 64_000;
-/// Highest bitrate of a re-encoded track in bit/s.
-const MAX_BITRATE: u32 = 256_000;
+/// Title of the mixed audio track.
+const MIX_TITLE: &str = "Mix";
 
 /// What happens to one audio stream of the input.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackEdit {
     /// Index of the audio stream in the input.
     pub stream: usize,
-    /// 0.0 drops the stream, 1.0 copies it unchanged, other values
-    /// re-encode it with that linear gain.
+    /// Linear gain in the mix. 0.0 leaves the stream out.
     pub gain: f32,
 }
 
@@ -48,7 +42,7 @@ pub struct ExportOptions {
     /// (the start snaps back to the video keyframe at or before `in`).
     /// `None` keeps the whole file.
     pub range_ns: Option<(i64, i64)>,
-    /// Audio streams not listed are copied unchanged.
+    /// Audio streams not listed enter the mix at gain 1.0.
     pub audio: Vec<TrackEdit>,
 }
 
@@ -108,12 +102,12 @@ impl From<ff::Error> for ExportError {
     }
 }
 
-/// Write `output` from `input`: stream copy for video and for audio with
-/// gain 1.0, drop gain 0.0, and re-encode other gains to Opus.
+/// Write `output` from `input`: stream copy for the video, and one Opus
+/// track "Mix" of all audio tracks at their gains. Gain 0.0 leaves a track
+/// out. With no audio left, the output has no audio track.
 ///
-/// The Opus bitrate is the measured bitrate of the source track, kept in
-/// 64..=256 kbit/s, else `DEFAULT_AUDIO_BITRATE`. The track keeps its title
-/// and language. Samples clamp to [-1, 1].
+/// The Opus bitrate is `DEFAULT_AUDIO_BITRATE`. The mix adds the tracks and
+/// limits the peaks (see `mix.rs`).
 ///
 /// The output goes to a temporary file `.<name>.part` in the output folder.
 /// It becomes `output` on success. On an error or a cancel the function
@@ -219,13 +213,16 @@ fn part_path(output: &Path) -> PathBuf {
 enum Lane {
     Drop,
     Copy,
-    Reenc(Box<Reenc>),
+    /// An audio stream in the mix.
+    Mix,
 }
 
 /// The output file with the state of each stream.
 struct Job {
     octx: format::context::Output,
     lanes: Vec<Lane>,
+    /// The mixed audio and its output stream index.
+    mixer: Option<(Mixer, usize)>,
     dts_fill: Vec<DtsFill>,
     /// Input index to output index.
     map: Vec<Option<usize>>,
@@ -247,7 +244,13 @@ impl Job {
                 self.map[i],
                 &self.out_tb,
             )?,
-            Lane::Reenc(r) => r.send(&pkt, start_ns, &mut self.octx, &self.out_tb)?,
+            Lane::Mix => {
+                if let Some((m, oi)) = &mut self.mixer {
+                    for p in m.send(i, &pkt, start_ns)? {
+                        write_encoded(&mut self.octx, *oi, self.out_tb[*oi], &p)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -276,21 +279,6 @@ impl Progress<'_> {
     }
 }
 
-/// The measured bitrate of an input audio stream in bit/s, if known.
-fn source_bitrate(ist: &format::stream::Stream<'_>) -> Option<u32> {
-    // SAFETY: `codecpar` is valid while the input context exists.
-    let par = unsafe { (*ist.parameters().as_ptr()).bit_rate };
-    let from_tag = || {
-        // Matroska writes the measured rate as the `BPS` tag.
-        ist.metadata()
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("BPS"))
-            .and_then(|(_, v)| v.trim().parse::<i64>().ok())
-    };
-    let bps = Some(par).filter(|b| *b > 0).or_else(from_tag)?;
-    u32::try_from(bps).ok()
-}
-
 fn run(
     input: &Path,
     part: &Path,
@@ -314,6 +302,7 @@ fn run(
     // The last edit of a stream wins.
     let gain_of = |i: usize| opts.audio.iter().rfind(|e| e.stream == i).map(|e| e.gain);
 
+    let mut mixer = Mixer::open(DEFAULT_AUDIO_BITRATE, MIX_TITLE)?;
     let mut lanes = Vec::new();
     let mut map: Vec<Option<usize>> = Vec::new();
     let mut in_tb = Vec::new();
@@ -328,18 +317,15 @@ fn run(
                 lanes.push(Lane::Drop);
                 map.push(None);
             }
-            Some(g) if g != 1.0 => {
-                let out_index = octx.nb_streams() as usize;
-                let kbps = source_bitrate(&ist)
-                    .map_or(DEFAULT_AUDIO_BITRATE, |b| b.clamp(MIN_BITRATE, MAX_BITRATE));
-                let r = Reenc::open(&ist, g, kbps, out_index)?;
-                add_copy_stream(
-                    &mut octx,
-                    r.enc.stream_params().parameters.clone(),
-                    copied_metadata(&ist),
+            _ if is_audio => {
+                mixer.add(
+                    ist.index(),
+                    ist.parameters(),
+                    ist.time_base(),
+                    gain.unwrap_or(1.0),
                 )?;
-                lanes.push(Lane::Reenc(Box::new(r)));
-                map.push(Some(out_index));
+                lanes.push(Lane::Mix);
+                map.push(None);
             }
             _ => {
                 map.push(Some(octx.nb_streams() as usize));
@@ -348,6 +334,18 @@ fn run(
             }
         }
     }
+    // The mix stream comes after the copied streams.
+    let mixer = if mixer.is_empty() {
+        None
+    } else {
+        let index = octx.nb_streams() as usize;
+        add_copy_stream(
+            &mut octx,
+            mixer.stream_params().parameters.clone(),
+            stream_metadata(mixer.stream_params()),
+        )?;
+        Some((mixer, index))
+    };
     let reference = ictx
         .streams()
         .best(media::Type::Video)
@@ -380,11 +378,12 @@ fn run(
         let ts = a / 1000;
         ictx.seek(ts, ..ts)?;
     }
-    let kept: Vec<bool> = map.iter().map(Option::is_some).collect();
+    let kept: Vec<bool> = lanes.iter().map(|l| !matches!(l, Lane::Drop)).collect();
     let mut select = Selector::new(opts.range_ns, reference, &kept);
     let mut job = Job {
         octx,
         lanes,
+        mixer,
         dts_fill,
         map,
         in_tb,
@@ -427,192 +426,13 @@ fn run(
         }
     }
     let start = select.start_ns().unwrap_or(0);
-    for lane in &mut job.lanes {
-        if let Lane::Reenc(r) = lane {
-            r.finish(start, &mut job.octx, &job.out_tb)?;
+    if let Some((m, oi)) = &mut job.mixer {
+        for p in m.finish(start)? {
+            write_encoded(&mut job.octx, *oi, job.out_tb[*oi], &p)?;
         }
     }
     job.octx.write_trailer()?;
     Ok(())
-}
-
-/// An audio track that goes through gain and the Opus encoder.
-struct Reenc {
-    dec: decoder::Audio,
-    rs: Option<resampling::Context>,
-    enc: AudioEncoder,
-    gain: f32,
-    /// Interleaved stereo samples that wait for a full block.
-    pending: Vec<f32>,
-    /// Time of the first pending sample in ns, from the output start.
-    next_ns: Option<i64>,
-    in_tb: Rational,
-    out_index: usize,
-}
-
-impl Reenc {
-    fn open(
-        ist: &format::stream::Stream<'_>,
-        gain: f32,
-        bitrate: u32,
-        out_index: usize,
-    ) -> Result<Self, ExportError> {
-        let dec = codec::context::Context::from_parameters(ist.parameters())?
-            .decoder()
-            .audio()?;
-        let enc = AudioEncoder::open(bitrate, out_index, "")?;
-        Ok(Self {
-            dec,
-            rs: None,
-            enc,
-            gain,
-            pending: Vec::new(),
-            next_ns: None,
-            in_tb: ist.time_base(),
-            out_index,
-        })
-    }
-
-    fn send(
-        &mut self,
-        pkt: &ff::Packet,
-        start_ns: i64,
-        octx: &mut format::context::Output,
-        out_tb: &[Rational],
-    ) -> Result<(), ExportError> {
-        self.dec.send_packet(pkt)?;
-        self.drain_dec(start_ns, octx, out_tb)
-    }
-
-    fn drain_dec(
-        &mut self,
-        start_ns: i64,
-        octx: &mut format::context::Output,
-        out_tb: &[Rational],
-    ) -> Result<(), ExportError> {
-        let mut f = frame::Audio::empty();
-        loop {
-            match self.dec.receive_frame(&mut f) {
-                Ok(()) => self.push(&mut f, start_ns, octx, out_tb)?,
-                Err(e) if again(&e) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    fn push(
-        &mut self,
-        f: &mut frame::Audio,
-        start_ns: i64,
-        octx: &mut format::context::Output,
-        out_tb: &[Rational],
-    ) -> Result<(), ExportError> {
-        if self.next_ns.is_none() {
-            let ts = f
-                .timestamp()
-                .or(f.pts())
-                .unwrap_or(0)
-                .rescale(self.in_tb, Rational(1, 1_000_000_000));
-            // The track starts at the output start, like the video.
-            self.next_ns = Some((ts - start_ns).max(0));
-        }
-        if f.channel_layout().bits() == 0 {
-            f.set_channel_layout(ChannelLayout::default(i32::from(f.channels())));
-        }
-        if self.rs.is_none() {
-            self.rs = Some(resampling::Context::get(
-                f.format(),
-                f.channel_layout(),
-                f.rate(),
-                Sample::F32(SampleType::Packed),
-                ChannelLayout::STEREO,
-                AUDIO_RATE as u32,
-            )?);
-        }
-        let mut conv = out_frame(f.samples() * 2 + 1024);
-        if let Some(rs) = self.rs.as_mut() {
-            rs.run(f, &mut conv)?;
-        }
-        self.take(&conv);
-        self.encode_blocks(false, octx, out_tb)
-    }
-
-    /// Apply the gain and queue the samples.
-    fn take(&mut self, conv: &frame::Audio) {
-        if conv.samples() > 0 {
-            let s = conv.plane::<f32>(0);
-            let g = self.gain;
-            self.pending.extend(
-                s[..conv.samples() * AUDIO_CHANNELS]
-                    .iter()
-                    .map(|v| (v * g).clamp(-1.0, 1.0)),
-            );
-        }
-    }
-
-    fn encode_blocks(
-        &mut self,
-        pad: bool,
-        octx: &mut format::context::Output,
-        out_tb: &[Rational],
-    ) -> Result<(), ExportError> {
-        let block = AUDIO_FRAME * AUDIO_CHANNELS;
-        if pad && !self.pending.is_empty() && !self.pending.len().is_multiple_of(block) {
-            let n = block - self.pending.len() % block;
-            self.pending.extend(std::iter::repeat_n(0.0, n));
-        }
-        let mut done = 0;
-        while self.pending.len() - done >= block {
-            let ns = self.next_ns.unwrap_or(0);
-            for p in self.enc.encode(ns, &self.pending[done..done + block])? {
-                write_encoded(octx, self.out_index, out_tb[self.out_index], &p)?;
-            }
-            self.next_ns = Some(ns + 1_000_000_000 * AUDIO_FRAME as i64 / i64::from(AUDIO_RATE));
-            done += block;
-        }
-        self.pending.drain(..done);
-        Ok(())
-    }
-
-    fn finish(
-        &mut self,
-        start_ns: i64,
-        octx: &mut format::context::Output,
-        out_tb: &[Rational],
-    ) -> Result<(), ExportError> {
-        self.dec.send_eof()?;
-        self.drain_dec(start_ns, octx, out_tb)?;
-        while let Some(rs) = self.rs.as_mut() {
-            let mut conv = out_frame(4096);
-            rs.flush(&mut conv)?;
-            if conv.samples() == 0 {
-                break;
-            }
-            self.take(&conv);
-        }
-        self.encode_blocks(true, octx, out_tb)?;
-        for p in self.enc.finish()? {
-            write_encoded(octx, self.out_index, out_tb[self.out_index], &p)?;
-        }
-        Ok(())
-    }
-}
-
-/// An output frame for the resampler, with room for `samples` frames.
-/// The resampler never allocates by itself.
-fn out_frame(samples: usize) -> frame::Audio {
-    let mut f = frame::Audio::new(
-        Sample::F32(SampleType::Packed),
-        samples,
-        ChannelLayout::STEREO,
-    );
-    f.set_rate(AUDIO_RATE as u32);
-    f
-}
-
-fn again(e: &ff::Error) -> bool {
-    matches!(e, ff::Error::Other { errno } if *errno == ff::util::error::EAGAIN)
-        || matches!(e, ff::Error::Eof)
 }
 
 /// Write an Opus packet (times in microseconds) to output stream `index`.

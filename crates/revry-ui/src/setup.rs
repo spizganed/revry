@@ -235,6 +235,60 @@ pub const QUALITY_RANGE: (u32, u32) = (1, 51);
 pub const BITRATE_RANGE: (u32, u32) = (1_000, 200_000);
 pub const BFRAMES_MAX: u32 = 4;
 pub const GOP_RANGE: (u32, u32) = (1, 10);
+/// Replay length in seconds: 5 s to 30 min.
+pub const BUFFER_RANGE: (u32, u32) = (5, 1800);
+/// Frame rate in frames per second.
+pub const FPS_RANGE: (u32, u32) = (1, 240);
+
+/// Read a replay length: seconds (`90`) or minutes and seconds (`1:30`).
+pub fn parse_length(text: &str) -> Option<u32> {
+    let t = text.trim();
+    let whole = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    match t.split_once(':') {
+        Some((m, s)) => {
+            let (m, s) = (whole(m)?, whole(s)?);
+            (s < 60).then(|| m.checked_mul(60)?.checked_add(s))?
+        }
+        None => whole(t),
+    }
+}
+
+/// The video bitrate of the encode in kbit/s, or `None` when it is not
+/// fixed: CQP has no bitrate. Without a GPU profile only the overrides
+/// count.
+pub fn video_bitrate_kbps(
+    profile: Option<&GpuProfile>,
+    over: &revry_core::config::EncodeOverrides,
+) -> Option<u32> {
+    let (rate_control, kbps) = match profile {
+        Some(p) => {
+            let mut rec = p.recommended.clone();
+            over.apply(&mut rec);
+            (rec.rate_control, rec.average_bitrate)
+        }
+        None => (over.rate_control.clone()?, over.bitrate_kbps),
+    };
+    if rate_control.eq_ignore_ascii_case("cqp") {
+        return None;
+    }
+    kbps.filter(|b| *b > 0)
+}
+
+/// RAM that the video of the buffer needs, as text: `About 90 MB at 12 Mbit/s`.
+pub fn buffer_ram_text(kbps: u32, seconds: u32) -> String {
+    let mb = f64::from(kbps) * f64::from(seconds) / 8000.0;
+    let size = if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else {
+        format!("{mb:.0} MB")
+    };
+    let rate = f64::from(kbps) / 1000.0;
+    format!("About {size} of video at {rate:.1} Mbit/s.")
+}
 
 /// What the UI knows about the GPU: from the daemon (`Info`), else from
 /// its own probe.
@@ -536,6 +590,46 @@ mod tests {
         reset_recommended(Category::Audio, &mut c);
         assert!(c.audio_split && !c.save_cue);
         assert!(is_recommended(Category::Cloud, &c));
+    }
+
+    #[test]
+    fn lengths_parse_as_seconds_or_minutes() {
+        assert_eq!(parse_length("90"), Some(90));
+        assert_eq!(parse_length(" 1:30 "), Some(90));
+        assert_eq!(parse_length("0:05"), Some(5));
+        assert_eq!(parse_length("30:00"), Some(1800));
+        assert_eq!(parse_length("1:75"), None);
+        assert_eq!(parse_length("1:"), None);
+        assert_eq!(parse_length(":30"), None);
+        assert_eq!(parse_length("-5"), None);
+        assert_eq!(parse_length("1:2:3"), None);
+        assert_eq!(parse_length("abc"), None);
+        assert_eq!(parse_length(""), None);
+    }
+
+    #[test]
+    fn buffer_estimate_needs_a_bitrate() {
+        assert_eq!(
+            buffer_ram_text(12_000, 60),
+            "About 90 MB of video at 12.0 Mbit/s."
+        );
+        assert_eq!(
+            buffer_ram_text(50_000, 1800),
+            "About 11.2 GB of video at 50.0 Mbit/s."
+        );
+        let set = revry_core::ProfileSet::builtin();
+        let p = set.profiles().first();
+        let mut over = revry_core::config::EncodeOverrides {
+            rate_control: Some("cqp".into()),
+            bitrate_kbps: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(video_bitrate_kbps(p, &over), None);
+        over.rate_control = Some("vbr".into());
+        assert_eq!(video_bitrate_kbps(p, &over), Some(10_000));
+        assert_eq!(video_bitrate_kbps(None, &over), Some(10_000));
+        over.rate_control = None;
+        assert_eq!(video_bitrate_kbps(None, &over), None);
     }
 
     #[test]

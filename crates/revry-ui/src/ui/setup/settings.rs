@@ -54,42 +54,62 @@ impl Setup {
         let base_quality = setup::base_quality(self.recommended());
         let buffer = self.draft.buffer_seconds.unwrap_or(base_buffer);
         let fps = self.draft.encode.fps.unwrap_or(base_fps);
+        let buffer_custom = self.custom_buffer || !BUFFER_CHOICES.contains(&buffer);
+        let fps_custom = self.custom_fps || !FPS_CHOICES.contains(&fps);
         let entity = cx.entity();
+        let mut buffer_segments: Vec<Segment> = BUFFER_CHOICES
+            .iter()
+            .map(|s| {
+                Segment::new(
+                    seconds_label(*s),
+                    format!("Keep the last {}", seconds_label(*s)),
+                )
+            })
+            .collect();
+        buffer_segments.push(Segment::new("Custom", "Type a length from 5 s to 30 min"));
         let buffer_control = segmented(
             "buffer",
-            BUFFER_CHOICES
-                .iter()
-                .map(|s| {
-                    Segment::new(
-                        seconds_label(*s),
-                        format!("Keep the last {}", seconds_label(*s)),
-                    )
-                })
-                .collect(),
-            BUFFER_CHOICES.iter().position(|s| *s == buffer),
-            size::SEGMENT_WIDE_W,
+            buffer_segments,
+            if buffer_custom {
+                Some(BUFFER_CHOICES.len())
+            } else {
+                BUFFER_CHOICES.iter().position(|s| *s == buffer)
+            },
+            size::SEGMENT_MID_W,
             look,
-            move |ix, _, cx| {
-                let s = BUFFER_CHOICES[ix];
-                entity.update(cx, |this, cx| {
-                    this.edit(cx, |c| c.buffer_seconds = (s != base_buffer).then_some(s))
+            move |ix, window, cx| {
+                entity.update(cx, |this, cx| match BUFFER_CHOICES.get(ix) {
+                    Some(&s) => {
+                        this.leave_custom(Num::Buffer);
+                        this.edit(cx, |c| c.buffer_seconds = (s != base_buffer).then_some(s))
+                    }
+                    None => this.pick_custom(Num::Buffer, buffer, window, cx),
                 });
             },
         );
         let entity = cx.entity();
+        let mut fps_segments: Vec<Segment> = FPS_CHOICES
+            .iter()
+            .map(|f| Segment::new(format!("{f}"), format!("Record at {f} frames per second")))
+            .collect();
+        fps_segments.push(Segment::new("Custom", "Type a rate from 1 to 240 fps"));
         let fps_control = segmented(
             "fps",
-            FPS_CHOICES
-                .iter()
-                .map(|f| Segment::new(format!("{f}"), format!("Record at {f} frames per second")))
-                .collect(),
-            FPS_CHOICES.iter().position(|f| *f == fps),
-            size::SEGMENT_W,
+            fps_segments,
+            if fps_custom {
+                Some(FPS_CHOICES.len())
+            } else {
+                FPS_CHOICES.iter().position(|f| *f == fps)
+            },
+            size::SEGMENT_MID_W,
             look,
-            move |ix, _, cx| {
-                let f = FPS_CHOICES[ix];
-                entity.update(cx, |this, cx| {
-                    this.edit(cx, |c| c.encode.fps = (f != base_fps).then_some(f))
+            move |ix, window, cx| {
+                entity.update(cx, |this, cx| match FPS_CHOICES.get(ix) {
+                    Some(&f) => {
+                        this.leave_custom(Num::Fps);
+                        this.edit(cx, |c| c.encode.fps = (f != base_fps).then_some(f))
+                    }
+                    None => this.pick_custom(Num::Fps, fps, window, cx),
                 });
             },
         );
@@ -110,45 +130,61 @@ impl Setup {
                 entity.update(cx, |this, cx| this.edit(cx, |c| c.encode.quality = v));
             },
         );
-        let buffer_hint: SharedString = if BUFFER_CHOICES.contains(&buffer) {
-            "The buffer lives in RAM. Longer needs more memory.".into()
-        } else {
-            format!("Now {buffer} s from config.toml. Pick one to replace it.").into()
-        };
+        let buffer_hint: SharedString =
+            match setup::video_bitrate_kbps(self.recommended(), &self.draft.encode) {
+                Some(kbps) => format!(
+                    "The buffer lives in RAM. {}",
+                    setup::buffer_ram_text(kbps, buffer)
+                ),
+                None => "The buffer lives in RAM. Longer needs more memory.".to_string(),
+            }
+            .into();
         let quality_hint: SharedString = match (quality, self.draft.encode.quality) {
             (None, Some(v)) => format!("Now a custom value, {v}. See Advanced.").into(),
             _ => format!("Balanced is {base_quality} for this GPU. Lower is better.").into(),
         };
-        let fps_hint: SharedString = if FPS_CHOICES.contains(&fps) {
-            "Match your game or monitor.".into()
-        } else {
-            format!("Now {fps} fps from config.toml.").into()
-        };
         vec![
-            field_row("Replay length", Some(buffer_hint), buffer_control, look).into_any_element(),
-            field_row("Frame rate", Some(fps_hint), fps_control, look).into_any_element(),
+            field_row(
+                "Replay length",
+                Some(buffer_hint),
+                v_flex()
+                    .gap(space::SM)
+                    .child(buffer_control)
+                    .when(buffer_custom, |el| {
+                        el.child(self.num_input(Num::Buffer, "s, or m:ss", None, look))
+                    }),
+                look,
+            )
+            .into_any_element(),
+            field_row(
+                "Frame rate",
+                Some("Match your game or monitor.".into()),
+                v_flex()
+                    .gap(space::SM)
+                    .child(fps_control)
+                    .when(fps_custom, |el| {
+                        el.child(self.num_input(Num::Fps, "fps", None, look))
+                    }),
+                look,
+            )
+            .into_any_element(),
             field_row("Quality", Some(quality_hint), quality_control, look).into_any_element(),
             field_row("GPU", None, self.gpu_panel(look), look).into_any_element(),
         ]
     }
 
-    fn num_row(
+    /// A number field with its unit and, after the user left it, its error.
+    fn num_input(
         &self,
         num: Num,
-        title: &'static str,
         unit: &'static str,
-        hint: String,
         disabled: Option<&'static str>,
         look: &Look,
     ) -> AnyElement {
         let Some((_, field)) = self.inputs.nums.iter().find(|(n, _)| *n == num) else {
             return div().into_any_element();
         };
-        let hint = match disabled {
-            Some(reason) => format!("{hint} {reason}"),
-            None => hint,
-        };
-        let control = v_flex()
+        v_flex()
             .gap(space::XS)
             .child(
                 h_flex()
@@ -156,6 +192,7 @@ impl Setup {
                     .child(
                         div().w(size::NUMBER_W).child(
                             Input::new(&field.input)
+                                .id(("num-input", num as usize))
                                 .small()
                                 .disabled(disabled.is_some()),
                         ),
@@ -167,9 +204,26 @@ impl Setup {
                     field
                         .error
                         .clone()
-                        .map(|e| error_line(("num-error", num as usize), e, look)),
+                        .map(|e| error_line(("num-error", num as usize), e, look).test_support()),
                 )
-            });
+            })
+            .into_any_element()
+    }
+
+    fn num_row(
+        &self,
+        num: Num,
+        title: &'static str,
+        unit: &'static str,
+        hint: String,
+        disabled: Option<&'static str>,
+        look: &Look,
+    ) -> AnyElement {
+        let hint = match disabled {
+            Some(reason) => format!("{hint} {reason}"),
+            None => hint,
+        };
+        let control = self.num_input(num, unit, disabled, look);
         field_row(title, Some(hint.into()), control, look).into_any_element()
     }
 

@@ -62,18 +62,9 @@ fn streams(path: &Path) -> Vec<(String, Option<String>)> {
             let par = s.parameters();
             (
                 format!("{:?}", par.id()),
-                s.metadata().get("title").map(str::to_string),
+                revry_encode::stream_title(&s.metadata()),
             )
         })
-        .collect()
-}
-
-/// Packet sizes of stream `index`.
-fn packet_sizes(path: &Path, index: usize) -> Vec<usize> {
-    let mut ictx = ff::format::input(path).unwrap();
-    ictx.packets()
-        .filter(|(s, _)| s.index() == index)
-        .map(|(_, p)| p.size())
         .collect()
 }
 
@@ -160,7 +151,7 @@ fn trim_and_drop_one_track() {
     let s = streams(&out);
     assert_eq!(s.len(), 2, "{s:?}");
     assert_eq!(s[0].0, "H264");
-    assert_eq!(s[1], ("OPUS".into(), Some("Game".into())));
+    assert_eq!(s[1], ("OPUS".into(), Some("Mix".into())));
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "not monotonic");
     assert_eq!(seen.last(), Some(&1.0));
     assert!(seen.len() <= 101);
@@ -168,7 +159,27 @@ fn trim_and_drop_one_track() {
 }
 
 #[test]
-fn gain_reencodes_one_track() {
+fn save_mixes_all_tracks_into_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    for name in ["out.mkv", "out.mp4"] {
+        let out = dir.path().join(name);
+        run(&src, &out, &ExportOptions::default()).expect("export");
+        let s = streams(&out);
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert_eq!(s[0].0, "H264");
+        assert_eq!(s[1], ("OPUS".into(), Some("Mix".into())));
+        // Both 0.3 sines are in the mix: the peak is above one track.
+        let p = peak(&out, 1);
+        assert!((0.45..=0.7).contains(&p), "{name} peak {p}");
+        let (dur, _) = probe(&out);
+        assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
+    }
+}
+
+#[test]
+fn muted_track_is_not_in_the_mix() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.mkv");
     make_source(&src);
@@ -177,30 +188,68 @@ fn gain_reencodes_one_track() {
         range_ns: None,
         audio: vec![TrackEdit {
             stream: 1,
-            gain: 0.5,
+            gain: 0.0,
         }],
     };
     run(&src, &out, &opts).expect("export");
     let s = streams(&out);
-    assert_eq!(s.len(), 3, "{s:?}");
-    assert_eq!(s[1], ("OPUS".into(), Some("Game".into())));
-    assert_eq!(s[2], ("OPUS".into(), Some("Mic".into())));
-
-    let before = peak(&src, 1);
-    let after = peak(&out, 1);
-    assert!(before > 0.25, "source peak {before}");
-    let ratio = after / before;
-    assert!((0.4..=0.6).contains(&ratio), "peak ratio {ratio}");
-    // The untouched track is a stream copy: same packets.
-    assert_eq!(packet_sizes(&src, 2), packet_sizes(&out, 2));
-    assert_ne!(packet_sizes(&src, 1), packet_sizes(&out, 1));
-    // The re-encoded track covers the whole clip, in sync.
-    let (dur, _) = probe(&out);
-    assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
+    assert_eq!(s.len(), 2, "{s:?}");
+    // Only the 0.3 sine of "Mic" is left.
+    let p = peak(&out, 1);
+    assert!((0.25..=0.36).contains(&p), "peak {p}");
 }
 
 #[test]
-fn gain_above_one_clamps() {
+fn gain_scales_one_track_in_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let opts = ExportOptions {
+        range_ns: None,
+        audio: vec![
+            TrackEdit {
+                stream: 1,
+                gain: 0.0,
+            },
+            TrackEdit {
+                stream: 2,
+                gain: 0.5,
+            },
+        ],
+    };
+    run(&src, &out, &opts).expect("export");
+    let p = peak(&out, 1);
+    assert!((0.12..=0.2).contains(&p), "peak {p}");
+}
+
+#[test]
+fn all_tracks_muted_leaves_no_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mkv");
+    let opts = ExportOptions {
+        range_ns: None,
+        audio: vec![
+            TrackEdit {
+                stream: 1,
+                gain: 0.0,
+            },
+            TrackEdit {
+                stream: 2,
+                gain: 0.0,
+            },
+        ],
+    };
+    run(&src, &out, &opts).expect("export");
+    let s = streams(&out);
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].0, "H264");
+}
+
+#[test]
+fn gain_above_one_is_limited() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.mkv");
     make_source(&src);

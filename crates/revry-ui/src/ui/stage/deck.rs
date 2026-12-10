@@ -66,7 +66,7 @@ impl Stage {
             DeckTab::Audio => div()
                 .text_size(text::DETAIL)
                 .text_color(look.c(|p| p.text_muted))
-                .child("Applies to the saved file. The preview plays without sound.")
+                .child("The saved file gets one track that mixes the tracks at these levels. The preview plays without sound.")
                 .into_any_element(),
         };
         let tab = |id: &'static str, label: &'static str, key: &str, which: DeckTab| {
@@ -463,7 +463,7 @@ impl Stage {
                     .id("audio-error")
                     .text_color(look.c(|p| p.danger_text))
                     .child(format!(
-                        "Cannot read the audio tracks: {e}. Save still copies them unchanged."
+                        "Cannot read the audio tracks: {e}. Save cannot mix them."
                     ))
                     .into_any_element();
             }

@@ -101,7 +101,7 @@ fn set_title(d: &mut Dictionary<'_>, title: &str) {
 
 /// Container metadata of one stream: its title, and the language `und`
 /// for audio.
-fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
+pub(crate) fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     if let Some(t) = &s.title {
         set_title(&mut d, t);

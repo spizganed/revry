@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use common::*;
 use revry_encode::{
-    AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder, AudioPlan, BackendPreference, Container,
+    AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder, BackendPreference, Container,
     PixelFormat, Plane, ReplayBuffer, ShrinkError, ShrinkOptions, ShrinkTarget, StreamParams,
     VideoFrame, save_mkv, shrink,
 };
@@ -87,6 +87,15 @@ fn options(target: ShrinkTarget) -> ShrinkOptions {
     o
 }
 
+/// Titles of the audio streams. MP4 keeps a title only as the handler name.
+fn audio_titles(path: &Path) -> Vec<Option<String>> {
+    let ictx = ffmpeg_next::format::input(path).unwrap();
+    ictx.streams()
+        .skip(1)
+        .map(|s| revry_encode::stream_title(&s.metadata()))
+        .collect()
+}
+
 #[test]
 fn shrink_to_one_mb() {
     let dir = tempfile::tempdir().unwrap();
@@ -112,19 +121,12 @@ fn shrink_to_one_mb() {
     assert_eq!(report.output_bytes, size);
     assert!(report.two_pass);
     assert_eq!(report.encoder, "libx264");
-    assert_eq!(report.plan.unwrap().audio, AudioPlan::Copy);
+    assert_eq!(report.plan.unwrap().audio_kbps, 96);
 
     let (dur, codecs) = probe(&out);
     assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
-    assert_eq!(codecs, ["h264", "opus", "opus"]);
-    // MP4 keeps a track title only as the handler name.
-    let ictx = ffmpeg_next::format::input(&out).unwrap();
-    let titles: Vec<_> = ictx
-        .streams()
-        .skip(1)
-        .map(|s| revry_encode::stream_title(&s.metadata()))
-        .collect();
-    assert_eq!(titles, [Some("Game".into()), Some("Mic".into())]);
+    assert_eq!(codecs, ["h264", "opus"]);
+    assert_eq!(audio_titles(&out), [Some("Mix".into())]);
 
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "not monotonic");
     assert_eq!(seen.last(), Some(&1.0));
@@ -132,7 +134,7 @@ fn shrink_to_one_mb() {
 }
 
 #[test]
-fn shrink_crf_to_mkv_and_reencode_audio() {
+fn shrink_crf_to_mkv_and_small_target_mix() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src.mkv");
     make_source(&src);
@@ -144,28 +146,27 @@ fn shrink_crf_to_mkv_and_reencode_audio() {
     assert!(r.plan.is_none());
     let (dur, codecs) = probe(&out);
     assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
-    assert_eq!(codecs, ["h264", "opus", "opus"]);
+    assert_eq!(codecs, ["h264", "opus"]);
+    assert_eq!(audio_titles(&out), [Some("Mix".into())]);
 
-    // A small target forces the 48 kbit/s Opus re-encode (2 x 128 kbit/s is
-    // more than a quarter of the budget).
+    // A small target lowers the mix to 48 kbit/s (96 kbit/s is more than a
+    // quarter of the budget).
     let out = dir.path().join("small.mp4");
     let r = shrink(
         &src,
         &out,
-        &options(ShrinkTarget::SizeMb(0.5)),
+        &options(ShrinkTarget::SizeMb(0.25)),
         &mut |_| {},
         &AtomicBool::new(false),
     )
     .expect("shrink");
-    assert_eq!(
-        r.plan.unwrap().audio,
-        AudioPlan::Opus { kbps_per_track: 48 }
-    );
+    assert_eq!(r.plan.unwrap().audio_kbps, 48);
     let size = std::fs::metadata(&out).unwrap().len();
-    assert!(size <= 500_000, "output {size} bytes");
+    assert!(size <= 250_000, "output {size} bytes");
     let (dur, codecs) = probe(&out);
     assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
-    assert_eq!(codecs, ["h264", "opus", "opus"]);
+    assert_eq!(codecs, ["h264", "opus"]);
+    assert_eq!(audio_titles(&out), [Some("Mix".into())]);
 }
 
 #[test]
@@ -320,4 +321,19 @@ fn shrink_without_a_usable_encoder_fails_early() {
         Err(ShrinkError::Encode(revry_encode::EncodeError::NoEncoder(_)))
     ));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// A profile with HEVC still gives H.264: the file must play in Discord.
+#[test]
+fn shrink_writes_h264_for_an_hevc_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_source(&src);
+    let out = dir.path().join("out.mp4");
+    let mut o = options(ShrinkTarget::Crf(32));
+    o.profile.recommended.codec = "hevc".into();
+    let r = shrink(&src, &out, &o, &mut |_| {}, &AtomicBool::new(false)).expect("shrink");
+    assert_eq!(r.encoder, "libx264");
+    let (_, codecs) = probe(&out);
+    assert_eq!(codecs, ["h264", "opus"]);
 }

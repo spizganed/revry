@@ -41,6 +41,10 @@ gpui_kit::actions!(
         SelectNext,
         /// Collapse or expand the sidebar.
         ToggleSidebar,
+        /// Focus the clip search field.
+        FocusSearch,
+        /// Rename the selected clip.
+        RenameClip,
         ThemeOledPitch,
         ThemeStudioCharcoal,
         ThemeDaylightPaper,
@@ -159,6 +163,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("i", SetIn, plain),
         KeyBinding::new("o", SetOut, plain),
         KeyBinding::new("f", ToggleFormat, plain),
+        KeyBinding::new("f2", RenameClip, plain),
         KeyBinding::new("escape", Dismiss, plain),
         KeyBinding::new("ctrl-s", SaveClip, ctx),
         KeyBinding::new("ctrl-shift-s", OpenShrink, ctx),
@@ -171,6 +176,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-3", MuteTrack3, ctx),
         KeyBinding::new("alt-4", MuteTrack4, ctx),
         KeyBinding::new("ctrl-b", ToggleSidebar, ctx),
+        KeyBinding::new("ctrl-f", FocusSearch, ctx),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }

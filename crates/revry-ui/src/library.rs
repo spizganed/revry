@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 /// File extensions that the library lists.
 const EXTENSIONS: [&str; 4] = ["mkv", "mp4", "webm", "mov"];
 
@@ -96,6 +98,93 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, ScanError> {
     // Same time: the later name first, so daemon names stay in time order.
     clips.sort_by(|a, b| b.modified.cmp(&a.modified).then(b.path.cmp(&a.path)));
     Ok(clips)
+}
+
+/// How the clip list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortKey {
+    /// Newest first.
+    #[default]
+    Date,
+    /// A to Z.
+    Name,
+    /// Largest first.
+    Size,
+    /// Longest first. A clip with no known length goes last.
+    Length,
+}
+
+impl SortKey {
+    pub const ALL: [Self; 4] = [Self::Date, Self::Name, Self::Size, Self::Length];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Date => "Date",
+            Self::Name => "Name",
+            Self::Size => "Size",
+            Self::Length => "Length",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Date => "Newest first",
+            Self::Name => "A to Z",
+            Self::Size => "Largest first",
+            Self::Length => "Longest first",
+        }
+    }
+}
+
+/// Indices into `clips` (newest first) that match `query`, in the order of
+/// `key`. The query is a case-insensitive part of the title.
+pub fn arrange(
+    clips: &[Clip],
+    key: SortKey,
+    query: &str,
+    duration: impl Fn(&Clip) -> Option<Duration>,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut shown: Vec<usize> = (0..clips.len())
+        .filter(|&ix| query.is_empty() || clips[ix].title.to_lowercase().contains(&query))
+        .collect();
+    // The sort is stable: equal clips keep the newest-first order.
+    match key {
+        SortKey::Date => {}
+        SortKey::Name => shown.sort_by_cached_key(|&ix| clips[ix].title.to_lowercase()),
+        SortKey::Size => shown.sort_by_key(|&ix| std::cmp::Reverse(clips[ix].bytes)),
+        SortKey::Length => shown.sort_by_key(|&ix| std::cmp::Reverse(duration(&clips[ix]))),
+    }
+    shown
+}
+
+/// The path that a rename of `path` to the file stem `name` makes. The
+/// folder and the extension stay. An error says what to change.
+pub fn rename_target(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a name.".into());
+    }
+    if name.contains(['/', '\0']) {
+        return Err("A name cannot contain a slash.".into());
+    }
+    if name.starts_with('.') {
+        return Err("A name cannot start with a dot.".into());
+    }
+    let mut file = name.to_string();
+    if let Some(ext) = path.extension() {
+        file.push('.');
+        file.push_str(&ext.to_string_lossy());
+    }
+    if file.len() > 255 {
+        return Err("That name is too long.".into());
+    }
+    let target = path.with_file_name(file);
+    if target != path && target.symlink_metadata().is_ok() {
+        return Err("A file with that name exists. Pick another name.".into());
+    }
+    Ok(target)
 }
 
 /// The display title of a clip file stem. A daemon name becomes
@@ -251,6 +340,54 @@ mod tests {
             scan(&dir.path().join("nope")),
             Err(ScanError::Missing(_))
         ));
+    }
+
+    fn clip_of(title: &str, bytes: u64, age: u64) -> Clip {
+        Clip {
+            path: format!("/c/{title}.mkv").into(),
+            title: title.into(),
+            bytes,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1000 - age),
+        }
+    }
+
+    #[test]
+    fn arrange_sorts_and_filters() {
+        let clips = [
+            clip_of("Zed", 10, 0),
+            clip_of("alpha", 30, 1),
+            clip_of("Beta fight", 20, 2),
+        ];
+        let len = |c: &Clip| match c.title.as_str() {
+            "Zed" => Some(Duration::from_secs(5)),
+            "alpha" => None,
+            _ => Some(Duration::from_secs(50)),
+        };
+        assert_eq!(arrange(&clips, SortKey::Date, "", len), [0, 1, 2]);
+        assert_eq!(arrange(&clips, SortKey::Name, "", len), [1, 2, 0]);
+        assert_eq!(arrange(&clips, SortKey::Size, "", len), [1, 2, 0]);
+        assert_eq!(arrange(&clips, SortKey::Length, "", len), [2, 0, 1]);
+        assert_eq!(arrange(&clips, SortKey::Date, " FIGHT ", len), [2]);
+        assert!(arrange(&clips, SortKey::Date, "nope", len).is_empty());
+    }
+
+    #[test]
+    fn rename_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.mkv");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(dir.path().join("b.mkv"), b"x").unwrap();
+        assert_eq!(
+            rename_target(&a, " boss fight ").unwrap(),
+            dir.path().join("boss fight.mkv")
+        );
+        assert_eq!(rename_target(&a, "a").unwrap(), a);
+        assert!(rename_target(&a, "").is_err());
+        assert!(rename_target(&a, "  ").is_err());
+        assert!(rename_target(&a, "x/y").is_err());
+        assert!(rename_target(&a, ".hidden").is_err());
+        assert!(rename_target(&a, "b").unwrap_err().contains("exists"));
+        assert!(rename_target(&a, &"n".repeat(300)).is_err());
     }
 
     #[test]

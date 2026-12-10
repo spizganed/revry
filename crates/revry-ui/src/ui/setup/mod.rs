@@ -92,17 +92,54 @@ enum Num {
     Bitrate,
     BFrames,
     Gop,
+    /// Custom replay length, shown under Replay length.
+    Buffer,
+    /// Custom frame rate, shown under Frame rate.
+    Fps,
 }
 
 impl Num {
-    const ALL: [Self; 4] = [Self::Quality, Self::Bitrate, Self::BFrames, Self::Gop];
+    const ALL: [Self; 6] = [
+        Self::Quality,
+        Self::Bitrate,
+        Self::BFrames,
+        Self::Gop,
+        Self::Buffer,
+        Self::Fps,
+    ];
 
+    /// True for the fields in the Advanced drawer.
+    fn advanced(self) -> bool {
+        !matches!(self, Self::Buffer | Self::Fps)
+    }
+
+    /// Read the field text. Empty means "use the profile value".
+    fn parse(self, text: &str) -> Result<Option<u32>, String> {
+        if self != Self::Buffer {
+            return parse_num(text, self.range());
+        }
+        let t = text.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        let (lo, hi) = self.range();
+        match setup::parse_length(t) {
+            Some(v) if (lo..=hi).contains(&v) => Ok(Some(v)),
+            _ => Err(
+                "Enter 5 s to 30 min as seconds (90) or minutes and seconds (1:30), \
+                      or leave it empty."
+                    .into(),
+            ),
+        }
+    }
     fn range(self) -> (u32, u32) {
         match self {
             Self::Quality => setup::QUALITY_RANGE,
             Self::Bitrate => setup::BITRATE_RANGE,
             Self::BFrames => (0, setup::BFRAMES_MAX),
             Self::Gop => setup::GOP_RANGE,
+            Self::Buffer => setup::BUFFER_RANGE,
+            Self::Fps => setup::FPS_RANGE,
         }
     }
 
@@ -112,6 +149,8 @@ impl Num {
             Self::Bitrate => c.encode.bitrate_kbps,
             Self::BFrames => c.encode.b_frames,
             Self::Gop => c.encode.keyframe_interval_sec,
+            Self::Buffer => c.buffer_seconds,
+            Self::Fps => c.encode.fps,
         }
     }
 
@@ -121,6 +160,8 @@ impl Num {
             Self::Bitrate => c.encode.bitrate_kbps = v,
             Self::BFrames => c.encode.b_frames = v,
             Self::Gop => c.encode.keyframe_interval_sec = v,
+            Self::Buffer => c.buffer_seconds = v,
+            Self::Fps => c.encode.fps = v,
         }
     }
 }
@@ -166,6 +207,10 @@ pub struct Setup {
     daemon_running: bool,
     apps: Apps,
     inputs: Inputs,
+    /// The user picked Custom for the replay length or the frame rate. The
+    /// field stays while the value equals a preset.
+    custom_buffer: bool,
+    custom_fps: bool,
     /// Set when the draft changed outside the inputs (Recommended,
     /// Discard). The next render writes the draft into the inputs.
     sync_inputs: bool,
@@ -266,6 +311,8 @@ impl Setup {
                 Apps::Ready(Vec::new())
             },
             inputs: Inputs::default(),
+            custom_buffer: false,
+            custom_fps: false,
             sync_inputs: false,
             clear_app_input: false,
             app_error: None,
@@ -294,8 +341,10 @@ impl Setup {
         &self.draft
     }
 
+    /// True when the draft differs from the file, or a field holds text
+    /// that is not a value yet. Save then shows the error.
     pub fn is_dirty(&self) -> bool {
-        self.draft != self.saved
+        self.draft != self.saved || self.inputs.nums.iter().any(|(_, f)| f.error.is_some())
     }
 
     pub fn is_recording_key(&self) -> bool {
@@ -355,6 +404,48 @@ impl Setup {
         cx.notify();
     }
 
+    fn field_mut(&mut self, num: Num) -> Option<&mut NumField> {
+        self.inputs
+            .nums
+            .iter_mut()
+            .find(|(n, _)| *n == num)
+            .map(|(_, f)| f)
+    }
+
+    /// Show the field of Custom, filled with `current`, and focus it.
+    fn pick_custom(&mut self, num: Num, current: u32, window: &mut Window, cx: &mut Context<Self>) {
+        match num {
+            Num::Buffer => self.custom_buffer = true,
+            Num::Fps => self.custom_fps = true,
+            _ => {}
+        }
+        if let Some(field) = self.field_mut(num) {
+            field.error = None;
+            field.shown = false;
+            let input = field.input.clone();
+            input.update(cx, |s, cx| {
+                s.set_value(current.to_string(), window, cx);
+                s.select_all(window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// A preset replaces the custom field: drop its error and text.
+    fn leave_custom(&mut self, num: Num) {
+        match num {
+            Num::Buffer => self.custom_buffer = false,
+            Num::Fps => self.custom_fps = false,
+            _ => {}
+        }
+        if let Some(field) = self.field_mut(num) {
+            field.error = None;
+            field.shown = false;
+        }
+        self.sync_inputs = true;
+    }
+
     /// The profile that the Recommended values come from.
     fn recommended(&self) -> Option<&revry_core::GpuProfile> {
         match &self.gpu {
@@ -372,6 +463,8 @@ impl Setup {
             return;
         }
         setup::reset_recommended(category, &mut self.draft);
+        self.custom_buffer = false;
+        self.custom_fps = false;
         for (_, f) in &mut self.inputs.nums {
             f.error = None;
             f.shown = false;
@@ -422,7 +515,7 @@ impl Setup {
                 self._subs.push(
                     cx.subscribe(&input, move |this, input, ev: &InputEvent, cx| {
                         let text = input.read(cx).value().to_string();
-                        let parsed = parse_num(&text, num.range());
+                        let parsed = num.parse(&text);
                         let Some((_, field)) = this.inputs.nums.iter_mut().find(|(n, _)| *n == num)
                         else {
                             return;
@@ -596,14 +689,18 @@ impl Setup {
     /// is bad.
     fn validate(&mut self, cx: &mut Context<Self>) -> bool {
         let mut ok = true;
-        for (_, f) in &mut self.inputs.nums {
+        let mut hidden = false;
+        for (num, f) in &mut self.inputs.nums {
             if f.error.is_some() {
                 f.shown = true;
                 ok = false;
+                hidden |= num.advanced();
             }
         }
         if !ok {
-            self.advanced[Category::Recording as usize] = true;
+            if hidden {
+                self.advanced[Category::Recording as usize] = true;
+            }
             self.save_error = Some("A field has a bad value. Fix it, then save again.".into());
             cx.notify();
         }
@@ -642,6 +739,8 @@ impl Setup {
     /// Drop the changes of the draft.
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.draft = self.saved.clone();
+        self.custom_buffer = false;
+        self.custom_fps = false;
         for (_, f) in &mut self.inputs.nums {
             f.error = None;
             f.shown = false;
@@ -1253,5 +1352,18 @@ mod tests {
         assert!(parse_num("0", (1, 51)).is_err());
         assert!(parse_num("abc", (1, 51)).is_err());
         assert!(parse_num("60", (1, 51)).is_err());
+    }
+
+    #[test]
+    fn length_field_takes_seconds_or_minutes() {
+        assert_eq!(Num::Buffer.parse("1:30"), Ok(Some(90)));
+        assert_eq!(Num::Buffer.parse(" 45 "), Ok(Some(45)));
+        assert_eq!(Num::Buffer.parse(""), Ok(None));
+        assert!(Num::Buffer.parse("2").is_err());
+        assert!(Num::Buffer.parse("31:00").is_err());
+        assert_eq!(Num::Buffer.parse("30:00"), Ok(Some(1800)));
+        assert!(Num::Fps.parse("0").is_err());
+        assert!(Num::Fps.parse("241").is_err());
+        assert_eq!(Num::Fps.parse("144"), Ok(Some(144)));
     }
 }

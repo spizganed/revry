@@ -325,6 +325,10 @@ pub mod size {
     pub const FIELD_W: Rems = rems(20.);
     /// A segment with a longer label (durations, quality, providers).
     pub const SEGMENT_WIDE_W: Rems = rems(5.5);
+    /// A segment of the clip sort control in the sidebar.
+    pub const SORT_W: Rems = rems(4.25);
+    /// A segment of the replay length and frame rate controls ("Custom").
+    pub const SEGMENT_MID_W: Rems = rems(4.5);
     /// A provider segment of the cloud panel ("Google Drive").
     pub const PROVIDER_W: Rems = rems(6.5);
     /// A theme segment of Appearance ("Studio Charcoal").

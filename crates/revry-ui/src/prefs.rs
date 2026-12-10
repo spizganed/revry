@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::library::SortKey;
 use crate::tokens::{ThemeName, TypePreset};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -16,6 +17,8 @@ pub struct Prefs {
     #[serde(rename = "type")]
     pub preset: TypePreset,
     pub sidebar_collapsed: bool,
+    /// Order of the clip list.
+    pub sort: SortKey,
 }
 
 /// Path of `ui.toml`.
@@ -60,11 +63,13 @@ mod tests {
             theme: ThemeName::DaylightPaper,
             preset: TypePreset::B,
             sidebar_collapsed: true,
+            sort: SortKey::Size,
         };
         prefs.save(&path).unwrap();
         assert_eq!(Prefs::load(&path), prefs);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("theme = \"daylight-paper\""), "{text}");
+        assert!(text.contains("sort = \"size\""), "{text}");
         std::fs::write(&path, "theme = 5").unwrap();
         assert_eq!(Prefs::load(&path), Prefs::default());
     }

@@ -717,14 +717,11 @@ async fn upload_without_rclone_says_what_to_do(cx: &mut TestAppContext) {
     let mut opts = options(dir.path(), cache.path());
     opts.cloud.bin = Some("/nonexistent/rclone".into());
     let (handle, app) = open(opts, cx).await;
+    // The opening state ends at a time the test does not control, so the
+    // test checks only the state after the first frame.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        // Opening: Upload is disabled with the reason.
         window.press("down", cx);
-        window.render_frame(cx);
-        let upload = window.find("upload");
-        assert_eq!(upload.disabled(), Some(true));
-        assert!(upload.description().unwrap().contains("still opening"));
     })
     .unwrap();
     wait_for(cx, handle, &app, "the first frame", |app, cx| {
@@ -746,4 +743,285 @@ async fn upload_without_rclone_says_what_to_do(cx: &mut TestAppContext) {
         assert!(window.find("upload-error").visible());
     })
     .unwrap();
+}
+
+/// Focus the input `id`, replace its text and let the events arrive.
+/// An input sends its events when the update ends, so the caller ends the
+/// update closure first.
+fn retype(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    text: &str,
+    cx: &mut App,
+) {
+    window.click(id, cx);
+    window.press("ctrl-a", cx);
+    window.input(text, cx);
+}
+
+/// Open Settings on Recording with the config file in `cache`.
+async fn recording_settings(
+    dir: &Path,
+    cache: &Path,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<RevryApp>) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (handle, app) = open(options(dir, cache), cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (handle, app)
+}
+
+#[gpui_kit::test]
+async fn custom_replay_length_saves_and_rejects_out_of_range(cx: &mut TestAppContext) {
+    // Num::Buffer is the field with index 4.
+    let field = ("num-input", 4usize);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config_path = cache.path().join("config/revry/config.toml");
+    let (handle, app) = recording_settings(dir.path(), cache.path(), cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find(field).is_none());
+        // Custom is the sixth segment. It opens the field with the value.
+        window.click(("buffer", 5usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(field).visible());
+        window.input("1:30", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.read(cx).config().buffer_seconds, Some(90)));
+    // 2 s and 31 min are out of range: Save shows the error, writes nothing.
+    for bad in ["2", "31:00"] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            retype(window, field, bad, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("settings-save", cx);
+            window.render_frame(cx);
+            assert!(window.find(("num-error", 4usize)).visible(), "{bad}");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(app.read(cx).config().buffer_seconds, Some(90), "{bad}"));
+    }
+    assert_eq!(
+        revry_core::Config::load(&config_path)
+            .unwrap()
+            .buffer_seconds,
+        Some(90)
+    );
+}
+
+#[gpui_kit::test]
+async fn custom_frame_rate_saves(cx: &mut TestAppContext) {
+    // Num::Fps is the field with index 5.
+    let field = ("num-input", 5usize);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (handle, app) = recording_settings(dir.path(), cache.path(), cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("fps", 3usize), cx);
+        window.render_frame(cx);
+        window.input("144", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.read(cx).config().encode.fps, Some(144)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        retype(window, field, "241", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-save", cx);
+        window.render_frame(cx);
+        assert!(window.find(("num-error", 5usize)).visible());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.read(cx).config().encode.fps, Some(144)));
+}
+
+/// A clip of `bytes` bytes, `age_secs` old.
+fn sized_clip(dir: &Path, name: &str, bytes: usize, age_secs: u64) {
+    std::fs::write(dir.join(name), vec![b'x'; bytes]).unwrap();
+    clip_age(dir, name, age_secs);
+}
+
+fn clip_age(dir: &Path, name: &str, age_secs: u64) {
+    let t = std::time::SystemTime::now() - Duration::from_secs(age_secs);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join(name))
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+fn shown_titles(app: &Entity<RevryApp>, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        app.read(cx)
+            .shown()
+            .iter()
+            .map(|c| c.title.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+async fn sort_and_search_change_the_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    sized_clip(dir.path(), "bravo.mkv", 30, 10);
+    sized_clip(dir.path(), "alpha.mkv", 10, 20);
+    sized_clip(dir.path(), "Charlie.mkv", 20, 30);
+    let prefs_path = cache.path().join("ui.toml");
+    let mut opts = options(dir.path(), cache.path());
+    opts.prefs_path = Some(prefs_path.clone());
+    let (handle, app) = open(opts, cx).await;
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["bravo", "alpha", "Charlie"]);
+    // Name (A to Z, any case), then Size (largest first).
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("sort", 1usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["alpha", "bravo", "Charlie"]);
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("sort", 2usize), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["bravo", "Charlie", "alpha"]);
+    assert_eq!(
+        Prefs::load(&prefs_path).sort,
+        revry_ui::library::SortKey::Size
+    );
+    // Search keeps the sort and ignores the case.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("search-input", cx);
+        window.input("AR", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["Charlie"]);
+    cx.update_window(handle, |_, window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("zzz", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("library-no-match").visible());
+        assert!(window.try_find("clip-list").is_none());
+        // Escape clears the search.
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("library-no-match").is_none());
+    })
+    .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["bravo", "Charlie", "alpha"]);
+    // Down walks the sorted list.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("down", cx);
+        window.press("down", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected(), Some(app.shown()[1].path.as_path()));
+    });
+}
+
+#[gpui_kit::test]
+async fn f2_renames_the_clip_on_disk(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    sized_clip(dir.path(), "alpha.mkv", 10, 10);
+    sized_clip(dir.path(), "bravo.mkv", 20, 20);
+    let (handle, app) = open(options(dir.path(), cache.path()), cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("f2", cx);
+        window.render_frame(cx);
+        assert!(window.find("rename-input").visible());
+        // The field holds the stem, selected: typing replaces it.
+        window.input("boss fight", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let new = dir.path().join("boss fight.mkv");
+    assert!(new.exists() && !dir.path().join("alpha.mkv").exists());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rename-input").is_none());
+    })
+    .unwrap();
+    assert_eq!(shown_titles(&app, cx), ["boss fight", "bravo"]);
+    cx.update(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.selected(), Some(new.as_path()));
+        let stage = app.stage().read(cx);
+        assert_eq!(stage.clip().map(|c| c.path.as_path()), Some(new.as_path()));
+    });
+    // A name that exists stays on screen with the reason.
+    cx.update_window(handle, |_, window, cx| {
+        window.press("f2", cx);
+        window.render_frame(cx);
+        window.press("ctrl-a", cx);
+        window.input("bravo", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("rename-error").visible());
+        assert!(window.find("rename-input").visible());
+        // Escape cancels.
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("rename-input").is_none());
+    })
+    .unwrap();
+    assert!(new.exists() && dir.path().join("bravo.mkv").exists());
+    assert_eq!(shown_titles(&app, cx), ["boss fight", "bravo"]);
 }

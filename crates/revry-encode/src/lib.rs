@@ -10,6 +10,7 @@ pub mod edit;
 pub mod encoder;
 pub mod frame;
 pub mod gpu;
+mod mix;
 pub mod mux;
 pub mod probe;
 pub mod shrink;
@@ -27,8 +28,8 @@ pub use gpu::{GpuFrame, Importer};
 pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, stream_title, trim};
 pub use probe::probe;
 pub use shrink::{
-    AudioPlan, BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget,
-    has_encoder, plan_bitrate, shrink,
+    BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget, has_encoder,
+    plan_bitrate, shrink,
 };
 
 /// Codec parameters and time base of one stream, for the muxer.
