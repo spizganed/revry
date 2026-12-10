@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use crate::error::CloudError;
-use crate::oauth::Question;
-use crate::rclone::{Rclone, rclone_error};
+use crate::rclone::{Rclone, rclone_error, upsert_ini_section, validate_remote_name};
 
 /// Home lab remote types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,53 +73,41 @@ impl std::fmt::Debug for NasForm {
 
 impl Rclone {
     /// Create or replace the NAS remote. Passwords go through `rclone obscure`.
+    /// Writes the section directly to the private config file so secrets never enter `argv`.
     /// Returns the remote name.
     pub fn add_nas(&self, form: &NasForm) -> Result<String, CloudError> {
-        let mut params: Vec<String> = Vec::new();
+        let mut entries: Vec<(&str, String)> = vec![("type", form.kind.rclone_type().to_string())];
         match form.kind {
             NasKind::Sftp => {
-                params.push(format!("host={}", form.host));
-                params.push(format!("user={}", form.user));
+                entries.push(("host", form.host.clone()));
+                entries.push(("user", form.user.clone()));
                 match &form.secret {
-                    NasSecret::Password(p) => params.push(format!("pass={}", self.obscure(p)?)),
-                    NasSecret::KeyFile(k) => params.push(format!("key_file={k}")),
+                    NasSecret::Password(p) => entries.push(("pass", self.obscure(p)?)),
+                    NasSecret::KeyFile(k) => entries.push(("key_file", k.clone())),
                 }
             }
             NasKind::WebDav => {
-                params.push(format!("url={}", form.host));
-                params.push("vendor=other".into());
-                params.push(format!("user={}", form.user));
-                params.push(format!("pass={}", self.obscure(password(form)?)?));
+                entries.push(("url", form.host.clone()));
+                entries.push(("vendor", "other".into()));
+                entries.push(("user", form.user.clone()));
+                entries.push(("pass", self.obscure(password(form)?)?));
             }
             NasKind::Smb => {
-                params.push(format!("host={}", form.host));
-                params.push(format!("user={}", form.user));
-                params.push(format!("pass={}", self.obscure(password(form)?)?));
+                entries.push(("host", form.host.clone()));
+                entries.push(("user", form.user.clone()));
+                entries.push(("pass", self.obscure(password(form)?)?));
             }
             NasKind::S3 => {
                 // S3 secret keys are stored as plain text by rclone: no obscure.
-                params.push("provider=Other".into());
-                params.push(format!("endpoint={}", form.host));
-                params.push(format!("access_key_id={}", form.user));
-                params.push(format!("secret_access_key={}", password(form)?));
+                entries.push(("provider", "Other".into()));
+                entries.push(("endpoint", form.host.clone()));
+                entries.push(("access_key_id", form.user.clone()));
+                entries.push(("secret_access_key", password(form)?.to_string()));
             }
         }
         let remote = form.kind.remote_name();
-        self.delete_remote(&remote)?;
-        let mut args: Vec<&str> = vec!["config", "create", &remote, form.kind.rclone_type()];
-        args.extend(params.iter().map(String::as_str));
-        args.push("--non-interactive");
-        let o = self.run(&args, None, self.command_timeout, "rclone config create")?;
-        if o.code != Some(0) {
-            return Err(rclone_error(&o));
-        }
-        let q = Question::parse(&o.stdout)?;
-        if !q.error.is_empty() {
-            return Err(CloudError::Rclone {
-                code: None,
-                message: q.error,
-            });
-        }
+        let pairs: Vec<(&str, &str)> = entries.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        upsert_ini_section(&self.config, &remote, &pairs)?;
         Ok(remote)
     }
 
@@ -131,10 +118,19 @@ impl Rclone {
         path: &str,
         timeout: Duration,
     ) -> Result<(), CloudError> {
+        validate_remote_name(remote)?;
         let target = format!("{remote}:{path}");
         let secs = format!("{}s", timeout.as_secs().max(1));
         let o = self.run(
-            &["lsd", &target, "--contimeout", &secs, "--timeout", &secs],
+            &[
+                "lsd",
+                "--contimeout",
+                &secs,
+                "--timeout",
+                &secs,
+                "--",
+                &target,
+            ],
             None,
             timeout + Duration::from_secs(2),
             "connection test",

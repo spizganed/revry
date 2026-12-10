@@ -17,8 +17,11 @@ case "$1 $2" in
   ;;
 "config delete")
   echo "$*" >>"$log"
+  shift 2
+  [ "$1" = "--" ] && shift
+  n="$1"
   # Remove the [name] section, like real rclone.
-  awk -v n="$3" '$0 == "[" n "]" { skip = 1; next } /^\[/ { skip = 0 } !skip' "$cfg" >"$cfg.tmp" &&
+  awk -v n="$n" '$0 == "[" n "]" { skip = 1; next } /^\[/ { skip = 0 } !skip' "$cfg" >"$cfg.tmp" &&
     mv "$cfg.tmp" "$cfg"
   ;;
 listremotes*)
@@ -27,6 +30,10 @@ listremotes*)
   ;;
 "config create")
   echo "$*" >>"$log"
+  [ -n "${RCLONE_CONFIG_REVRY_DRIVE_CLIENT_ID:-}" ] &&
+    echo "env_drive_client_id=$RCLONE_CONFIG_REVRY_DRIVE_CLIENT_ID" >>"$log"
+  [ -n "${RCLONE_CONFIG_REVRY_DRIVE_CLIENT_SECRET:-}" ] &&
+    echo "env_drive_client_secret=set" >>"$log"
   printf '[%s]\ntype = %s\n' "$3" "$4" >>"$cfg"
   case "$4" in
   drive|dropbox|onedrive)
@@ -69,21 +76,28 @@ JSON
   esac
   ;;
 "lsd "*)
-  case "$2" in
+  target=""
+  for a in "$@"; do target="$a"; done
+  case "$target" in
   *bad*) echo "Failed to lsd: connection refused" >&2; exit 3 ;;
   *) echo "          -1 2026-12-08 00:00:00        -1 clips" ;;
   esac
   ;;
 "copyto "*)
-  case "$2" in
+  shift
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+  [ "$1" = "--" ] && shift
+  src="$1"
+  dest="$2"
+  case "$src" in
   *fail*)
     echo '{"level":"error","msg":"permission denied","source":"x"}' >&2
     exit 1
     ;;
   esac
-  echo "copyto $3" >>"$log"
+  echo "copyto $dest" >>"$log"
   echo "pid $$" >>"$log"
-  case "$2" in
+  case "$src" in
   *slow*)
     # Report slowly for about 6 s, so a test can cancel.
     i=1
@@ -93,6 +107,9 @@ JSON
       i=$((i + 1))
     done
     exit 0
+    ;;
+  *nonutf8*)
+    printf 'non-utf8 \377\376 line\n' >&2
     ;;
   esac
   echo '{"level":"info","msg":"start","source":"x"}' >&2

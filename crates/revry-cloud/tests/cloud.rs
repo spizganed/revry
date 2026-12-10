@@ -87,7 +87,18 @@ fn drive_with_credentials_passes_them_to_create() {
     rc.connect_oauth(OAuthProvider::Drive, &creds, &mut |_| {})
         .unwrap();
     let log = calls(&d);
-    assert!(log.contains("client_id=my-id client_secret=my-secret"));
+    assert!(!log.contains("my-secret"));
+    assert!(!log.contains("config create revry_drive drive client_id="));
+    assert!(log.contains("env_drive_client_id=my-id"));
+    assert!(log.contains("env_drive_client_secret=set"));
+    let cfg = fs::read_to_string(rc.config_file()).unwrap();
+    assert!(cfg.contains("[revry_drive]"));
+    assert!(cfg.contains("client_id = my-id"));
+    assert!(cfg.contains("client_secret = my-secret"));
+    assert_eq!(
+        fs::metadata(rc.config_file()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert!(!format!("{creds:?}").contains("my-secret"));
 }
 
@@ -140,10 +151,19 @@ fn sftp_password_is_obscured_and_never_plain() {
     assert_eq!(remote, "revry_sftp");
     let log = calls(&d);
     assert!(log.contains("obscure"));
-    // The fake obscure is rot13: hunter2 becomes uhagre2.
-    assert!(log.contains("pass=uhagre2"));
     assert!(!log.contains("hunter2"));
-    assert!(log.contains("host=nas.lan user=me"));
+    assert!(!log.contains("uhagre2"));
+    let cfg = fs::read_to_string(rc.config_file()).unwrap();
+    assert!(cfg.contains("[revry_sftp]"));
+    assert!(cfg.contains("host = nas.lan"));
+    assert!(cfg.contains("user = me"));
+    // The fake obscure is rot13: hunter2 becomes uhagre2.
+    assert!(cfg.contains("pass = uhagre2"));
+    assert!(!cfg.contains("hunter2"));
+    assert_eq!(
+        fs::metadata(rc.config_file()).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
     assert!(!format!("{form:?}").contains("hunter2"));
 }
 
@@ -160,7 +180,8 @@ fn sftp_key_file_skips_obscure() {
     rc.add_nas(&form).unwrap();
     let log = calls(&d);
     assert!(!log.contains("obscure"));
-    assert!(log.contains("key_file=/home/me/.ssh/id_ed25519"));
+    let cfg = fs::read_to_string(rc.config_file()).unwrap();
+    assert!(cfg.contains("key_file = /home/me/.ssh/id_ed25519"));
 }
 
 #[test]
@@ -177,10 +198,15 @@ fn webdav_smb_and_s3_params() {
     rc.add_nas(&mk(NasKind::Smb, "smb.lan")).unwrap();
     rc.add_nas(&mk(NasKind::S3, "https://s3.lan")).unwrap();
     let log = calls(&d);
-    assert!(log.contains("webdav url=https://dav.lan vendor=other user=u pass=nop"));
-    assert!(log.contains("smb host=smb.lan user=u pass=nop"));
-    assert!(log.contains(
-        "s3 provider=Other endpoint=https://s3.lan access_key_id=u secret_access_key=abc"
+    assert!(!log.contains("secret_access_key"));
+    assert!(!log.contains("nop"));
+    let cfg = fs::read_to_string(rc.config_file()).unwrap();
+    assert!(cfg.contains(
+        "[revry_webdav]\ntype = webdav\nurl = https://dav.lan\nvendor = other\nuser = u\npass = nop"
+    ));
+    assert!(cfg.contains("[revry_smb]\ntype = smb\nhost = smb.lan\nuser = u\npass = nop"));
+    assert!(cfg.contains(
+        "[revry_s3]\ntype = s3\nprovider = Other\nendpoint = https://s3.lan\naccess_key_id = u\nsecret_access_key = abc"
     ));
 }
 
@@ -439,4 +465,197 @@ fn share_real_litterbox() {
     )
     .unwrap();
     println!("LINK {link}");
+}
+
+fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, body).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn rejects_invalid_remote_names_and_allows_dash_filename() {
+    let (d, rc) = setup();
+    let dash_file = d.path().join("-clip.mkv");
+    fs::write(&dash_file, b"x").unwrap();
+
+    for bad in ["", "-flag", "a:b", "a,b=1", "a/b", "a\\b", "a b", "a\nb"] {
+        assert!(matches!(rc.remove_remote(bad), Err(CloudError::Parse(_))));
+        assert!(matches!(
+            rc.test_connection(bad, "", Duration::from_secs(1)),
+            Err(CloudError::Parse(_))
+        ));
+        assert!(matches!(
+            rc.upload(&dash_file, bad, "", &mut |_| {}, &AtomicBool::new(false)),
+            Err(CloudError::Parse(_))
+        ));
+    }
+
+    let mut seen = Vec::new();
+    rc.upload(
+        &dash_file,
+        "revry_dropbox",
+        "",
+        &mut |p| seen.push(p),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(seen.len(), 2);
+}
+
+#[test]
+fn upload_survives_non_utf8_stderr() {
+    let (d, rc) = setup();
+    let file = d.path().join("nonutf8.mkv");
+    fs::write(&file, b"x").unwrap();
+    let mut seen = Vec::new();
+    rc.upload(
+        &file,
+        "revry_dropbox",
+        "",
+        &mut |p| seen.push(p),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].percent(), 100);
+}
+
+#[test]
+fn oauth_survives_non_utf8_stderr() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = write_script(
+        d.path(),
+        "rclone",
+        r#"#!/bin/sh
+printf 'bad\377\376bytes\n' >&2
+echo '2026/12/08 03:38:03 NOTICE: If your browser doesn'\''t open automatically go to the following link: http://127.0.0.1:53682/auth?state=ok' >&2
+echo '{"State":"","Option":null,"Error":"","Result":""}'
+"#,
+    );
+    let rc = Rclone::new(bin, d.path().join("revry/rclone.conf")).unwrap();
+    let mut urls = Vec::new();
+    let remote = rc
+        .connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |u| urls.push(u.to_string()),
+        )
+        .unwrap();
+    assert_eq!(remote, "revry_dropbox");
+    assert_eq!(urls, vec!["http://127.0.0.1:53682/auth?state=ok"]);
+}
+
+#[test]
+fn oauth_and_nas_preserve_existing_remote_on_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let cfg_path = d.path().join("revry/rclone.conf");
+    let rc_ok = Rclone::new(fake(), &cfg_path).unwrap();
+    rc_ok
+        .connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+    let before = fs::read_to_string(&cfg_path).unwrap();
+
+    let failing = write_script(
+        d.path(),
+        "fail-rclone",
+        r#"#!/bin/sh
+shift 2
+if [ "$1" = "config" ] && [ "$2" = "create" ]; then
+  echo '[{"State":"*oauth-islocal,,,"}]' > /dev/null
+  echo '{"State":"*oauth-islocal,,,","Option":{"Name":"config_is_local","DefaultStr":"true"},"Error":""}'
+  exit 0
+fi
+echo "oauth aborted" >&2
+exit 1
+"#,
+    );
+    let rc_fail = Rclone::new(failing, &cfg_path).unwrap();
+    let err = rc_fail
+        .connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    assert!(matches!(err, CloudError::Rclone { code: Some(1), .. }));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+    assert_eq!(rc_ok.list_remotes().unwrap(), vec!["revry_dropbox"]);
+
+    let bad_nas = NasForm {
+        kind: NasKind::Sftp,
+        host: "bad\nhost".into(),
+        user: "u".into(),
+        secret: NasSecret::Password("pw".into()),
+        path: String::new(),
+    };
+    assert!(matches!(rc_ok.add_nas(&bad_nas), Err(CloudError::Parse(_))));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+}
+
+#[test]
+fn oauth_nonzero_exit_with_empty_json_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = write_script(
+        d.path(),
+        "rclone",
+        r#"#!/bin/sh
+echo '{}'
+echo 'auth failed' >&2
+exit 1
+"#,
+    );
+    let rc = Rclone::new(bin, d.path().join("revry/rclone.conf")).unwrap();
+    let err = rc
+        .connect_oauth(
+            OAuthProvider::Dropbox,
+            &OAuthCredentials::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+    match err {
+        CloudError::Rclone { code, message } => {
+            assert_eq!(code, Some(1));
+            assert!(message.contains("auth failed"));
+        }
+        other => panic!("wrong error: {other}"),
+    }
+}
+
+#[test]
+fn share_rejects_redirects_and_directories() {
+    use revry_cloud::{ShareHost, ShareHosts};
+    let dir = tempfile::tempdir().unwrap();
+    let err = revry_cloud::share(
+        &ShareHosts::default(),
+        ShareHost::Catbox,
+        dir.path(),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("regular files"), "{err}");
+
+    let file = dir.path().join("clip.mp4");
+    fs::write(&file, b"x").unwrap();
+    let (url, server) = fake_host(302, "https://evil.example/a");
+    let hosts = ShareHosts {
+        catbox: url,
+        ..Default::default()
+    };
+    let err = revry_cloud::share(
+        &hosts,
+        ShareHost::Catbox,
+        &file,
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    server.join().unwrap();
+    assert!(err.to_string().contains("HTTP 302"), "{err}");
 }

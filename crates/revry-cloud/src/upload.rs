@@ -1,4 +1,3 @@
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +8,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::error::CloudError;
-use crate::rclone::Rclone;
+use crate::rclone::{Rclone, read_lossy_lines, validate_remote_name};
 
 /// One progress report of an upload.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +68,7 @@ impl Rclone {
         on_progress: &mut dyn FnMut(Progress),
         cancel: &AtomicBool,
     ) -> Result<(), CloudError> {
+        validate_remote_name(remote)?;
         let name = local_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -81,10 +81,9 @@ impl Rclone {
         };
         let mut child = self
             .command()
-            .arg("copyto")
+            .args(["copyto", "--use-json-log", "--stats", "1s", "-v", "--"])
             .arg(local_file)
             .arg(&dest)
-            .args(["--use-json-log", "--stats", "1s", "-v"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -92,18 +91,16 @@ impl Rclone {
         let stderr = child.stderr.take();
         let reader = thread::spawn(move || {
             let Some(p) = stderr else { return };
-            for line in BufReader::new(p).lines().map_while(Result::ok) {
-                let msg = if let Some(pr) = parse_progress_line(&line) {
+            read_lossy_lines(p, |line| {
+                let msg = if let Some(pr) = parse_progress_line(line) {
                     Line::Progress(pr)
-                } else if let Some(e) = parse_error_line(&line) {
+                } else if let Some(e) = parse_error_line(line) {
                     Line::Error(e)
                 } else {
-                    continue;
-                };
-                if tx.send(msg).is_err() {
                     return;
-                }
-            }
+                };
+                let _ = tx.send(msg);
+            });
         });
         let mut last_error = None;
         loop {
@@ -122,7 +119,17 @@ impl Rclone {
             }
         }
         let _ = reader.join();
-        let status = child.wait()?;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CloudError::Cancelled);
+            }
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         if status.success() {
             Ok(())
         } else {

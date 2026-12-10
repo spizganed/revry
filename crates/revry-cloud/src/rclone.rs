@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -104,8 +105,13 @@ impl Rclone {
 
     /// Build a command with `--config` first and stdin set to null.
     pub(crate) fn command(&self) -> Command {
-        let mut c = Command::new(&self.bin);
-        c.arg("--config").arg(&self.config);
+        Self::command_with_config(&self.bin, &self.config)
+    }
+
+    /// Build a command for a specific config file with `--config` first and stdin set to null.
+    pub(crate) fn command_with_config(bin: &Path, config: &Path) -> Command {
+        let mut c = Command::new(bin);
+        c.arg("--config").arg(config);
         c.stdin(Stdio::null());
         c
     }
@@ -188,8 +194,9 @@ impl Rclone {
 
     /// Delete a remote. A missing remote is not an error.
     pub(crate) fn delete_remote(&self, name: &str) -> Result<(), CloudError> {
+        validate_remote_name(name)?;
         let o = self.run(
-            &["config", "delete", name],
+            &["config", "delete", "--", name],
             None,
             self.command_timeout,
             "rclone config delete",
@@ -277,8 +284,200 @@ fn ensure_config(path: &Path) -> Result<(), CloudError> {
 }
 
 /// Keep the config file private: it holds tokens.
-fn restrict_config(path: &Path) {
+pub(crate) fn restrict_config(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+/// Reject remote names that rclone could parse as flags or connection strings.
+pub(crate) fn validate_remote_name(name: &str) -> Result<(), CloudError> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name
+            .chars()
+            .any(|c| matches!(c, ':' | ',' | '/' | '\\') || c.is_whitespace() || c.is_control())
+    {
+        return Err(CloudError::Parse(format!("invalid remote name: {name:?}")));
+    }
+    Ok(())
+}
+
+/// Reject control characters that would break INI section formatting.
+pub(crate) fn validate_ini_value(val: &str, field: &str) -> Result<(), CloudError> {
+    if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(CloudError::Parse(format!(
+            "{field} contains invalid control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Read lines from `r` without aborting on non-UTF-8 bytes.
+pub(crate) fn read_lossy_lines<R: Read>(r: R, mut on_line: impl FnMut(&str)) {
+    let mut reader = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf);
+                on_line(&line);
+            }
+        }
+    }
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Create a unique `0600` file in `dir` without following symlinks or overwriting.
+fn create_unique_private(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File), CloudError> {
+    let pid = std::process::id();
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".{prefix}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(f) => return Ok((path, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CloudError::Io(e)),
+        }
+    }
+}
+
+/// Write `contents` to `path` atomically with `0600` permissions.
+fn write_private_atomic(path: &Path, contents: &str) -> Result<(), CloudError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let (tmp_path, mut f) = create_unique_private(dir, "rclone.conf")?;
+    if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CloudError::Io(e));
+    }
+    drop(f);
+    restrict_config(&tmp_path);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CloudError::Io(e));
+    }
+    restrict_config(path);
+    Ok(())
+}
+
+/// Remove `[section]` from INI text, returning the remaining lines.
+fn strip_ini_section(ini: &str, section: &str) -> String {
+    let header = format!("[{section}]");
+    let mut out = String::new();
+    let mut skip = false;
+    for line in ini.lines() {
+        let trimmed = line.trim();
+        if trimmed == header {
+            skip = true;
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            skip = false;
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Insert or replace `[section]` in `config_path` atomically with `0600` mode.
+pub(crate) fn upsert_ini_section(
+    config_path: &Path,
+    section: &str,
+    entries: &[(&str, &str)],
+) -> Result<(), CloudError> {
+    validate_remote_name(section)?;
+    for (k, v) in entries {
+        validate_ini_value(k, "config key")?;
+        validate_ini_value(v, k)?;
+    }
+    let existing = match fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(CloudError::Io(e)),
+    };
+    let mut body = strip_ini_section(&existing, section);
+    if !body.is_empty() && !body.ends_with("\n\n") {
+        if !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+    body.push_str(&format!("[{section}]\n"));
+    for (k, v) in entries {
+        body.push_str(&format!("{k} = {v}\n"));
+    }
+    write_private_atomic(config_path, &body)
+}
+
+/// Read all `key = value` pairs from `[section]` in `config_path`.
+pub(crate) fn read_ini_section(
+    config_path: &Path,
+    section: &str,
+) -> Result<Vec<(String, String)>, CloudError> {
+    let text = fs::read_to_string(config_path)?;
+    let header = format!("[{section}]");
+    let mut in_section = false;
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == header {
+            in_section = true;
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                break;
+            }
+            continue;
+        }
+        if in_section && let Some((k, v)) = trimmed.split_once('=') {
+            pairs.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Ok(pairs)
+}
+
+/// Temporary `0600` config file for staging OAuth setup, removed on drop.
+pub(crate) struct TempConfig {
+    pub(crate) path: PathBuf,
+}
+
+impl TempConfig {
+    pub(crate) fn new_next_to(config_path: &Path) -> Result<Self, CloudError> {
+        let dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(dir)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let (path, f) = create_unique_private(dir, "rclone.staging")?;
+        drop(f);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[cfg(test)]

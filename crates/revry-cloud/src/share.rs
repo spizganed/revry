@@ -205,6 +205,7 @@ fn agent() -> Agent {
     let config = Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(15)))
         // The host reads the whole file before it answers.
         .timeout_recv_response(Some(Duration::from_secs(300)))
@@ -229,7 +230,11 @@ pub fn share(
     cancel: &AtomicBool,
 ) -> Result<String, CloudError> {
     let f = File::open(file)?;
-    let bytes = f.metadata()?.len();
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(CloudError::Share("only regular files can be shared".into()));
+    }
+    let bytes = meta.len();
     if let Some(why) = host.block(bytes) {
         return Err(CloudError::Share(why));
     }
@@ -242,7 +247,7 @@ pub fn share(
     let total = (head.len() as u64) + bytes + (tail.len() as u64);
     let mut body = Cursor::new(head)
         .chain(Counting {
-            inner: f,
+            inner: f.take(bytes),
             sent: 0,
             total: bytes,
             start: std::time::Instant::now(),
@@ -269,7 +274,7 @@ pub fn share(
         .body_mut()
         .read_to_string()
         .map_err(|e| CloudError::Share(format!("no answer from {}: {e}", host.name())))?;
-    if status >= 400 {
+    if !(200..300).contains(&status) {
         let shown: String = text.trim().chars().take(120).collect();
         return Err(CloudError::Share(format!(
             "{} refused the file (HTTP {status}): {shown}",

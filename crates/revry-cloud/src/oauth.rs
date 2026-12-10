@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
@@ -7,7 +7,10 @@ use std::time::Instant;
 use serde::Deserialize;
 
 use crate::error::CloudError;
-use crate::rclone::{Rclone, rclone_error};
+use crate::rclone::{
+    Rclone, TempConfig, rclone_error, read_ini_section, read_lossy_lines, restrict_config,
+    upsert_ini_section, validate_ini_value, wait_deadline,
+};
 
 /// Cloud providers that use a browser OAuth consent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,29 +158,47 @@ impl Rclone {
             return Err(CloudError::DriveCredentialsRequired);
         }
         let remote = provider.remote_name();
-        self.delete_remote(&remote)?;
+        let mut envs: Vec<(String, String)> = Vec::new();
+        if creds.present() {
+            let id = creds.client_id.as_deref().unwrap();
+            let secret = creds.client_secret.as_deref().unwrap();
+            validate_ini_value(id, "client_id")?;
+            validate_ini_value(secret, "client_secret")?;
+            let upper = remote.to_ascii_uppercase();
+            envs.push((format!("RCLONE_CONFIG_{upper}_CLIENT_ID"), id.to_string()));
+            envs.push((
+                format!("RCLONE_CONFIG_{upper}_CLIENT_SECRET"),
+                secret.to_string(),
+            ));
+        }
+        let staging = TempConfig::new_next_to(&self.config)?;
 
-        let mut args: Vec<String> = vec![
+        let args: Vec<String> = vec![
             "config".into(),
             "create".into(),
             remote.clone(),
             provider.rclone_type().into(),
+            "--non-interactive".into(),
         ];
-        if creds.present() {
-            args.push(format!("client_id={}", creds.client_id.as_deref().unwrap()));
-            args.push(format!(
-                "client_secret={}",
-                creds.client_secret.as_deref().unwrap()
-            ));
-        }
-        args.push("--non-interactive".into());
-        let mut q = self.turn(&args, on_url)?;
+        let mut q = self.turn(&staging.path, &args, &envs, on_url)?;
 
         for _ in 0..MAX_TURNS {
             if !q.error.is_empty() {
                 return Err(CloudError::OAuth(q.error));
             }
             if q.is_done() {
+                let mut pairs = read_ini_section(&staging.path, &remote)?;
+                if creds.present() {
+                    let id = creds.client_id.as_deref().unwrap();
+                    let secret = creds.client_secret.as_deref().unwrap();
+                    set_kv(&mut pairs, "client_id", id);
+                    set_kv(&mut pairs, "client_secret", secret);
+                }
+                let refs: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                upsert_ini_section(&self.config, &remote, &refs)?;
                 return Ok(remote);
             }
             let result = q.answer()?;
@@ -194,15 +215,24 @@ impl Rclone {
             ]
             .map(String::from)
             .to_vec();
-            q = self.turn(&args, on_url)?;
+            q = self.turn(&staging.path, &args, &envs, on_url)?;
         }
         Err(CloudError::OAuth("too many config turns".into()))
     }
 
     /// Run one state machine turn and stream the auth URL to `on_url`.
-    fn turn(&self, args: &[String], on_url: &mut dyn FnMut(&str)) -> Result<Question, CloudError> {
-        let mut child = self
-            .command()
+    fn turn(
+        &self,
+        config: &Path,
+        args: &[String],
+        envs: &[(String, String)],
+        on_url: &mut dyn FnMut(&str),
+    ) -> Result<Question, CloudError> {
+        let mut cmd = Self::command_with_config(&self.bin, config);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -220,13 +250,13 @@ impl Rclone {
         let err = thread::spawn(move || {
             let mut all = String::new();
             if let Some(p) = err_pipe {
-                for line in BufReader::new(p).lines().map_while(Result::ok) {
-                    if let Some(url) = parse_auth_url(&line) {
+                read_lossy_lines(p, |line| {
+                    if let Some(url) = parse_auth_url(line) {
                         let _ = tx.send(url);
                     }
-                    all.push_str(&line);
+                    all.push_str(line);
                     all.push('\n');
-                }
+                });
             }
             all
         });
@@ -245,16 +275,26 @@ impl Rclone {
                 }
             }
         }
-        let status = child.wait()?;
+        let left = self.oauth_timeout.saturating_sub(start.elapsed());
+        let code = wait_deadline(&mut child, left, "oauth browser step")?;
         let stdout = out.join().unwrap_or_default();
         let stderr = err.join().unwrap_or_default();
-        if stdout.trim().is_empty() {
+        restrict_config(config);
+        if code != Some(0) || stdout.trim().is_empty() {
             return Err(rclone_error(&crate::rclone::Output {
                 stdout,
                 stderr,
-                code: status.code(),
+                code,
             }));
         }
         Question::parse(&stdout)
+    }
+}
+
+fn set_kv(pairs: &mut Vec<(String, String)>, key: &str, val: &str) {
+    if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
+        *existing = val.to_string();
+    } else {
+        pairs.push((key.to_string(), val.to_string()));
     }
 }
