@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, TrySendError};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shm::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::diagnostics::{BackendKind, BufferDataType, CapturePath, Diagnostics, PathDecision};
@@ -23,6 +24,85 @@ pub struct Region {
     pub y: i16,
     pub width: u16,
     pub height: u16,
+}
+
+/// One XRandR monitor area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorGeometry {
+    pub region: Region,
+    pub primary: bool,
+}
+
+/// Which X11 monitor area to capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorSelect {
+    /// Capture the whole root window.
+    Full,
+    /// Capture a fixed area in root coordinates.
+    Region(Region),
+    /// Capture the zero-based RandR monitor index.
+    Index(usize),
+    /// Follow the RandR monitor of the focused window (`_NET_ACTIVE_WINDOW`).
+    Active,
+}
+
+/// Overlap area in square pixels between two regions.
+fn intersection_area(a: Region, b: Region) -> u64 {
+    let x0 = i32::from(a.x).max(i32::from(b.x));
+    let y0 = i32::from(a.y).max(i32::from(b.y));
+    let x1 = (i32::from(a.x) + i32::from(a.width)).min(i32::from(b.x) + i32::from(b.width));
+    let y1 = (i32::from(a.y) + i32::from(a.height)).min(i32::from(b.y) + i32::from(b.height));
+    if x1 <= x0 || y1 <= y0 {
+        0
+    } else {
+        (x1 - x0) as u64 * (y1 - y0) as u64
+    }
+}
+
+/// Picks the RandR monitor region for `select` from `monitors` and the
+/// focused window rectangle in root coordinates. Returns `None` to capture
+/// the whole root window.
+pub fn select_monitor_region(
+    select: MonitorSelect,
+    monitors: &[MonitorGeometry],
+    active_window: Option<Region>,
+) -> Option<Region> {
+    match select {
+        MonitorSelect::Full => None,
+        MonitorSelect::Region(r) => Some(r),
+        MonitorSelect::Index(i) => monitors.get(i).map(|m| m.region),
+        MonitorSelect::Active => {
+            if monitors.is_empty() {
+                return None;
+            }
+            if let Some(win) = active_window {
+                let mut best: Option<(u64, bool, Region)> = None;
+                for m in monitors {
+                    let area = intersection_area(win, m.region);
+                    if area == 0 {
+                        continue;
+                    }
+                    let better = match best {
+                        None => true,
+                        Some((best_area, best_primary, _)) => {
+                            area > best_area || (area == best_area && m.primary && !best_primary)
+                        }
+                    };
+                    if better {
+                        best = Some((area, m.primary, m.region));
+                    }
+                }
+                if let Some((_, _, r)) = best {
+                    return Some(r);
+                }
+            }
+            monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| monitors.first())
+                .map(|m| m.region)
+        }
+    }
 }
 
 /// Maps an X11 visual to a DRM fourcc. Only 32 bits per pixel with 8-bit
@@ -323,10 +403,84 @@ impl Session {
     }
 }
 
+/// Active RandR monitors for `root`. Empty when RandR is unavailable.
+fn query_monitors(conn: &RustConnection, root: Window) -> Vec<MonitorGeometry> {
+    let Ok(cookie) = conn.randr_get_monitors(root, true) else {
+        return Vec::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return Vec::new();
+    };
+    reply
+        .monitors
+        .into_iter()
+        .map(|m| MonitorGeometry {
+            region: Region {
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+            },
+            primary: m.primary,
+        })
+        .collect()
+}
+
+/// Geometry of the focused window (`_NET_ACTIVE_WINDOW`) in root coordinates.
+fn query_active_window_region(
+    conn: &RustConnection,
+    root: Window,
+    net_active_window: u32,
+) -> Option<Region> {
+    let reply = conn
+        .get_property(false, root, net_active_window, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let win = reply.value32()?.next()?;
+    if win == 0 || win == root {
+        return None;
+    }
+    let geom = conn.get_geometry(win).ok()?.reply().ok()?;
+    let pos = conn
+        .translate_coordinates(win, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
+    Some(Region {
+        x: pos.dst_x,
+        y: pos.dst_y,
+        width: geom.width,
+        height: geom.height,
+    })
+}
+
+/// Resolves `select` against the current X11 RandR layout and focus state.
+fn resolve_monitor(
+    conn: &RustConnection,
+    root: Window,
+    select: MonitorSelect,
+    net_active_window: Option<u32>,
+) -> Option<Region> {
+    match select {
+        MonitorSelect::Full => None,
+        MonitorSelect::Region(r) => Some(r),
+        MonitorSelect::Index(_) | MonitorSelect::Active => {
+            let monitors = query_monitors(conn, root);
+            let active = if select == MonitorSelect::Active {
+                net_active_window.and_then(|atom| query_active_window_region(conn, root, atom))
+            } else {
+                None
+            };
+            select_monitor_region(select, &monitors, active)
+        }
+    }
+}
+
 /// X11 capture backend.
 pub struct X11Capture {
     fps: u32,
-    region: Option<Region>,
+    monitor: MonitorSelect,
     diagnostics: Arc<Mutex<Diagnostics>>,
     error: ErrorSlot,
     stop: Arc<AtomicBool>,
@@ -336,13 +490,21 @@ pub struct X11Capture {
 impl X11Capture {
     /// `region` `None` captures the whole root window.
     pub fn new(fps: u32, region: Option<Region>) -> Self {
+        Self::with_monitor(
+            fps,
+            region.map_or(MonitorSelect::Full, MonitorSelect::Region),
+        )
+    }
+
+    /// Captures the X11 monitor chosen by `monitor`.
+    pub fn with_monitor(fps: u32, monitor: MonitorSelect) -> Self {
         let diag = Diagnostics {
             backend: BackendKind::X11,
             ..Default::default()
         };
         Self {
             fps: fps.max(1),
-            region,
+            monitor,
             diagnostics: Arc::new(Mutex::new(diag)),
             error: ErrorSlot::default(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -377,12 +539,35 @@ impl X11Capture {
         self.stop();
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let (conn, screen_num) = x11rb::connect(None).map_err(x11_err)?;
-        let session = Session::attach(&conn, screen_num, self.region, &self.diagnostics)?;
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| CaptureError::X11("screen number out of range".into()))?
+            .root;
+        let net_active_window = if self.monitor == MonitorSelect::Active {
+            conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.atom)
+        } else {
+            None
+        };
+        let initial_region = resolve_monitor(&conn, root, self.monitor, net_active_window);
+        if let MonitorSelect::Index(i) = self.monitor
+            && initial_region.is_none()
+        {
+            log::warn!(
+                "capture.monitor: monitor {} not found; capture the whole screen",
+                i + 1
+            );
+        }
+        let session = Session::attach(&conn, screen_num, initial_region, &self.diagnostics)?;
         self.stop.store(false, Ordering::Relaxed);
         let stop = self.stop.clone();
         let diag = self.diagnostics.clone();
         let error = self.error.clone();
-        let region = self.region;
+        let monitor = self.monitor;
         let fps = self.fps;
         let thread = std::thread::Builder::new()
             .name("revry-capture-x11".into())
@@ -391,7 +576,8 @@ impl X11Capture {
                 let res = capture_loop(
                     &conn,
                     screen_num,
-                    region,
+                    monitor,
+                    net_active_window,
                     &mut session,
                     fps,
                     &frames,
@@ -422,7 +608,8 @@ impl X11Capture {
 fn capture_loop(
     conn: &RustConnection,
     screen_num: usize,
-    region: Option<Region>,
+    monitor: MonitorSelect,
+    net_active_window: Option<u32>,
     session: &mut Session,
     fps: u32,
     frames: &Sender<CapturedFrame>,
@@ -441,17 +628,22 @@ fn capture_loop(
         std::thread::sleep(sleep);
         deadline = next;
 
-        // About once a second, look for a root size change (RandR). A
-        // larger screen gives no ShmGetImage error, so only this check
-        // finds it.
+        // About once a second, look for a root size change (RandR) or an
+        // active-monitor change.
         if count.is_multiple_of(fps) {
             let now = root_size(conn, session.target.root)?;
-            if now != session.target.root_size {
+            let resolved = resolve_monitor(conn, session.target.root, monitor, net_active_window);
+            let desired = capture_region(resolved, now.0, now.1);
+            if now != session.target.root_size
+                || desired.is_some_and(|r| r != session.target.region)
+            {
                 log::info!(
-                    "X11 root size changed from {:?} to {now:?}; attaching a new segment",
-                    session.target.root_size
+                    "X11 capture area changed (root {:?} -> {now:?}, region {:?} -> {:?}); attaching a new segment",
+                    session.target.root_size,
+                    session.target.region,
+                    desired,
                 );
-                session.reattach(conn, screen_num, region, diag)?;
+                session.reattach(conn, screen_num, resolved, diag)?;
             }
         }
         count = count.wrapping_add(1);
@@ -460,7 +652,8 @@ fn capture_loop(
             // A smaller screen makes the region invalid. Probe again,
             // attach a new segment and retry once.
             log::warn!("ShmGetImage failed ({e}); attaching a new segment");
-            session.reattach(conn, screen_num, region, diag)?;
+            let resolved = resolve_monitor(conn, session.target.root, monitor, net_active_window);
+            session.reattach(conn, screen_num, resolved, diag)?;
             session.grab(conn)?;
         }
         let t = &session.target;
@@ -589,5 +782,98 @@ mod tests {
             height: 100,
         };
         assert_eq!(capture_region(Some(gone), 1280, 720), None);
+    }
+
+    #[test]
+    fn select_monitor_by_index_and_active() {
+        let left = Region {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let right = Region {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let monitors = [
+            MonitorGeometry {
+                region: left,
+                primary: false,
+            },
+            MonitorGeometry {
+                region: right,
+                primary: true,
+            },
+        ];
+
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Full, &monitors, None),
+            None
+        );
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Region(left), &monitors, None),
+            Some(left)
+        );
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Index(0), &monitors, None),
+            Some(left)
+        );
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Index(1), &monitors, None),
+            Some(right)
+        );
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Index(2), &monitors, None),
+            None
+        );
+
+        // Focused window fully on the left monitor.
+        let win_left = Region {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Active, &monitors, Some(win_left)),
+            Some(left)
+        );
+
+        // Focused window spanning both monitors: larger overlap wins.
+        let win_span = Region {
+            x: 1700,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Active, &monitors, Some(win_span)),
+            Some(right)
+        );
+
+        // No focused window or offscreen window falls back to primary.
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Active, &monitors, None),
+            Some(right)
+        );
+        let offscreen = Region {
+            x: -500,
+            y: -500,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Active, &monitors, Some(offscreen)),
+            Some(right)
+        );
+
+        // Empty monitor list falls back to full screen.
+        assert_eq!(
+            select_monitor_region(MonitorSelect::Active, &[], Some(win_left)),
+            None
+        );
     }
 }

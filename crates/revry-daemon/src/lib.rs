@@ -217,8 +217,8 @@ pub fn pipeline_spec(opts: &Options) -> (Result<PipelineSpec, String>, DaemonInf
             audio_bitrate: DEFAULT_AUDIO_BITRATE,
             source,
             monitor: match &opts.config.capture {
-                CaptureMode::Desktop { monitor } => monitor::parse_index(monitor),
-                _ => None,
+                CaptureMode::Desktop { monitor } => monitor::parse_select(monitor),
+                _ => revry_capture::x11::MonitorSelect::Active,
             },
             allowlist_apps,
         }

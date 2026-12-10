@@ -17,7 +17,8 @@ use crate::profile::Recommended;
 pub enum CaptureMode {
     /// Buffer one monitor all the time.
     Desktop {
-        /// `active`, or a monitor number from 1.
+        /// X11 monitor: `active` (focused window's monitor) or a monitor
+        /// number from 1. On Wayland the portal dialog chooses the monitor.
         #[serde(default = "default_monitor")]
         monitor: String,
     },

@@ -27,6 +27,10 @@ pub struct Encoder {
     enc: encoder::Video,
     candidate: Candidate,
     options: EncoderOptions,
+    /// Input frame dimensions accepted by `encode` (may be larger than output).
+    src_width: u32,
+    src_height: u32,
+    /// Encoded output dimensions.
     width: u32,
     height: u32,
     input: Pixel,
@@ -153,7 +157,22 @@ impl Encoder {
         height: u32,
         fps: u32,
     ) -> Result<Self, EncodeError> {
-        Self::open_inner(candidates, width, height, fps, None)
+        Self::open_scaled(candidates, width, height, width, height, fps)
+    }
+
+    /// Open the first candidate that works, scaling CPU frames from
+    /// `src_width x src_height` to `out_width x out_height`.
+    pub fn open_scaled(
+        candidates: &[Candidate],
+        src_width: u32,
+        src_height: u32,
+        out_width: u32,
+        out_height: u32,
+        fps: u32,
+    ) -> Result<Self, EncodeError> {
+        Self::open_inner(
+            candidates, src_width, src_height, out_width, out_height, fps, None,
+        )
     }
 
     /// Opens the first candidate of the backend of `first` that works. The
@@ -176,6 +195,8 @@ impl Encoder {
             &own,
             first.width(),
             first.height(),
+            first.width(),
+            first.height(),
             fps,
             Some((&frames, pixel)),
         )
@@ -183,13 +204,15 @@ impl Encoder {
 
     fn open_inner(
         candidates: &[Candidate],
+        src_width: u32,
+        src_height: u32,
         width: u32,
         height: u32,
         fps: u32,
         gpu_input: Option<(&BufRef, Pixel)>,
     ) -> Result<Self, EncodeError> {
         init()?;
-        if width == 0 || height == 0 || fps == 0 {
+        if src_width == 0 || src_height == 0 || width == 0 || height == 0 || fps == 0 {
             return Err(EncodeError::BadFrame("zero width, height or fps".into()));
         }
         let mut attempts = Vec::new();
@@ -230,6 +253,8 @@ impl Encoder {
                             enc,
                             candidate: c.clone(),
                             options: options.clone(),
+                            src_width,
+                            src_height,
                             width,
                             height,
                             input: encoder_input(c.backend),
@@ -317,14 +342,17 @@ impl Encoder {
         if self.gpu {
             return Err(EncodeError::BadFrame("the encoder takes GPU frames".into()));
         }
-        if f.width != self.width || f.height != self.height {
+        if f.width != self.src_width || f.height != self.src_height {
             return Err(EncodeError::BadFrame(format!(
-                "frame {}x{} does not match encoder {}x{}",
-                f.width, f.height, self.width, self.height
+                "frame {}x{} does not match encoder input {}x{}",
+                f.width, f.height, self.src_width, self.src_height
             )));
         }
         let src = fill_frame(f)?;
-        let mut out = if src.format() == self.input {
+        let mut out = if src.format() == self.input
+            && self.src_width == self.width
+            && self.src_height == self.height
+        {
             src
         } else {
             let scaler = match &mut self.scaler {
@@ -333,8 +361,8 @@ impl Encoder {
                     src: src.format(),
                     ctx: scaling::Context::get(
                         src.format(),
-                        self.width,
-                        self.height,
+                        self.src_width,
+                        self.src_height,
                         self.input,
                         self.width,
                         self.height,
@@ -524,5 +552,41 @@ mod tests {
         let o: EncoderOptions = vec![("preset", "ultrafast".into())];
         assert_eq!(open_options("libx264", &o), o);
         assert_eq!(open_options("hevc_nvenc", &o), o);
+    }
+
+    #[test]
+    fn open_scaled_downscales_cpu_frames() {
+        let c = Candidate {
+            encoder: "libx264",
+            backend: Backend::Software,
+            codec: Codec::H264,
+            vendor: revry_core::Vendor::Nvidia,
+            option_sets: vec![vec![("preset", "ultrafast".into()), ("crf", "28".into())]],
+        };
+        let mut enc = Encoder::open_scaled(&[c], 640, 360, 320, 180, 30).expect("libx264 opens");
+        // SAFETY: `parameters` holds a valid `AVCodecParameters`.
+        let (out_w, out_h) = unsafe {
+            let par = enc.stream_params().parameters.as_ptr();
+            ((*par).width as u32, (*par).height as u32)
+        };
+        assert_eq!((out_w, out_h), (320, 180));
+
+        let bgra = vec![128u8; 640 * 360 * 4];
+        let mut packets = Vec::new();
+        for i in 0..4i64 {
+            let vf = VideoFrame {
+                width: 640,
+                height: 360,
+                format: PixelFormat::Bgra,
+                planes: vec![crate::frame::Plane {
+                    data: &bgra,
+                    stride: 640 * 4,
+                }],
+                pts_ns: i * 33_333_333,
+            };
+            packets.extend(enc.encode(&vf).expect("encode"));
+        }
+        packets.extend(enc.finish().expect("finish"));
+        assert!(!packets.is_empty());
     }
 }

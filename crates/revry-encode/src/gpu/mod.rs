@@ -408,10 +408,16 @@ fn vaapi_vendor_ids(vendor: Vendor) -> &'static [u16] {
     }
 }
 
-/// Imports DMA-BUF frames into hardware frames for one encoder backend.
-pub enum Importer {
+enum ImporterInner {
     Cuda(Box<cuda::CudaImporter>),
     Vaapi(Box<vaapi::VaapiImporter>),
+}
+
+/// Imports DMA-BUF frames into hardware frames for one encoder backend.
+pub struct Importer {
+    inner: ImporterInner,
+    /// Optional `(max_w, max_h)` cap applied on the GPU during import.
+    max_resolution: Option<(u32, u32)>,
 }
 
 impl Importer {
@@ -427,21 +433,32 @@ impl Importer {
     /// importer uses the first render node of the vendor.
     pub fn open_on(vendor: Vendor, device: Option<u64>) -> Result<Self, ImportError> {
         crate::init().map_err(|e| ImportError::new(e.to_string()))?;
-        match vendor {
-            Vendor::Nvidia => Ok(Self::Cuda(Box::new(cuda::CudaImporter::open()?))),
+        let inner = match vendor {
+            Vendor::Nvidia => ImporterInner::Cuda(Box::new(cuda::CudaImporter::open()?)),
             Vendor::Amd | Vendor::Intel => {
                 let node = vaapi_render_node(vaapi_vendor_ids(vendor), device)
                     .ok_or_else(|| ImportError::new(format!("no {vendor:?} render node")))?;
-                Ok(Self::Vaapi(Box::new(vaapi::VaapiImporter::open(&node)?)))
+                ImporterInner::Vaapi(Box::new(vaapi::VaapiImporter::open(&node)?))
             }
-        }
+        };
+        Ok(Self {
+            inner,
+            max_resolution: None,
+        })
+    }
+
+    /// Sets the maximum output `(width, height)` for imported GPU frames.
+    /// Frames larger than the cap are downscaled on the GPU keeping aspect
+    /// ratio and even dimensions.
+    pub fn set_max_resolution(&mut self, max: Option<(u32, u32)>) {
+        self.max_resolution = max;
     }
 
     /// The encoder backend of the frames.
     pub fn backend(&self) -> Backend {
-        match self {
-            Self::Cuda(_) => Backend::Nvenc,
-            Self::Vaapi(_) => Backend::Vaapi,
+        match &self.inner {
+            ImporterInner::Cuda(_) => Backend::Nvenc,
+            ImporterInner::Vaapi(_) => Backend::Vaapi,
         }
     }
 
@@ -451,9 +468,9 @@ impl Importer {
         if sw_format(fourcc).is_none() {
             return Vec::new();
         }
-        match self {
-            Self::Cuda(i) => i.modifiers(fourcc),
-            Self::Vaapi(i) => i.modifiers(fourcc),
+        match &self.inner {
+            ImporterInner::Cuda(i) => i.modifiers(fourcc),
+            ImporterInner::Vaapi(i) => i.modifiers(fourcc),
         }
     }
 
@@ -474,9 +491,13 @@ impl Importer {
         {
             return Err(ImportError::rejected("forced rejection (test build)"));
         }
-        let frame = match self {
-            Self::Cuda(i) => i.import(buf)?,
-            Self::Vaapi(i) => i.import(buf)?,
+        let (out_w, out_h) = match self.max_resolution {
+            Some((mw, mh)) => revry_core::cap_resolution(buf.width, buf.height, mw, mh),
+            None => (buf.width, buf.height),
+        };
+        let frame = match &mut self.inner {
+            ImporterInner::Cuda(i) => i.import(buf, out_w, out_h)?,
+            ImporterInner::Vaapi(i) => i.import(buf, out_w, out_h)?,
         };
         Ok(GpuFrame {
             frame,

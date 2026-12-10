@@ -62,8 +62,23 @@ struct Graph {
     sink: *mut ffi::AVFilterContext,
 }
 
+/// VA-API filter graph description for mapping and optional downscaling.
+fn filter_chain(src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> String {
+    if (src_w, src_h) == (out_w, out_h) {
+        "hwmap=derive_device=vaapi,scale_vaapi=format=nv12".into()
+    } else {
+        format!("hwmap=derive_device=vaapi,scale_vaapi=w={out_w}:h={out_h}:format=nv12")
+    }
+}
+
 impl Graph {
-    fn new(drm_frames: &BufRef, width: u32, height: u32) -> Result<Self, ImportError> {
+    fn new(
+        drm_frames: &BufRef,
+        width: u32,
+        height: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<Self, ImportError> {
         // SAFETY: plain libavfilter setup. The graph owns the filters;
         // `Graph::drop` frees it, also on an early error return.
         unsafe {
@@ -127,8 +142,7 @@ impl Graph {
             (*outputs).filter_ctx = g.src;
             (*inputs).name = ffi::av_strdup(c"out".as_ptr());
             (*inputs).filter_ctx = g.sink;
-            let chain =
-                CString::new("hwmap=derive_device=vaapi,scale_vaapi=format=nv12").expect("no NUL");
+            let chain = CString::new(filter_chain(width, height, out_w, out_h)).expect("no NUL");
             let ret = ffi::avfilter_graph_parse_ptr(
                 graph,
                 chain.as_ptr(),
@@ -210,13 +224,23 @@ impl Va {
     }
 }
 
+/// Cached DRM frames context and filter graph for one input/output geometry.
+struct VaapiState {
+    graph: Graph,
+    frames: BufRef,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    fourcc: u32,
+}
+
 /// The AMD and Intel importer.
 pub struct VaapiImporter {
     va: Va,
     display: Display,
     drm: BufRef,
-    /// DRM frames context and graph for the current size and format.
-    state: Option<(Graph, BufRef, u32, u32, u32)>,
+    state: Option<VaapiState>,
 }
 
 // SAFETY: the graph and the contexts have no thread affinity. The owner
@@ -242,9 +266,18 @@ impl VaapiImporter {
         self.display.modifiers(fourcc)
     }
 
-    pub(super) fn import(&mut self, buf: &DmaBuf<'_>) -> Result<frame::Video, ImportError> {
+    pub(super) fn import(
+        &mut self,
+        buf: &DmaBuf<'_>,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<frame::Video, ImportError> {
         let (w, h, f) = (buf.width, buf.height, buf.fourcc);
-        if !matches!(&self.state, Some((_, _, sw, sh, sf)) if (*sw, *sh, *sf) == (w, h, f)) {
+        let reuse = matches!(
+            &self.state,
+            Some(s) if (s.src_w, s.src_h, s.out_w, s.out_h, s.fourcc) == (w, h, out_w, out_h, f)
+        );
+        if !reuse {
             let sw = sw_format(f).ok_or_else(|| ImportError::new(format!("format {f:#x}")))?;
             self.state = None;
             let frames = hw_frames(
@@ -255,11 +288,19 @@ impl VaapiImporter {
                 h,
                 0,
             )?;
-            let graph = Graph::new(&frames, w, h)?;
-            self.state = Some((graph, frames, w, h, f));
+            let graph = Graph::new(&frames, w, h, out_w, out_h)?;
+            self.state = Some(VaapiState {
+                graph,
+                frames,
+                src_w: w,
+                src_h: h,
+                out_w,
+                out_h,
+                fourcc: f,
+            });
         }
-        let (graph, frames, ..) = self.state.as_ref().expect("state is set");
-        let result = convert(graph, frames, buf).and_then(|out| {
+        let s = self.state.as_ref().expect("state is set");
+        let result = convert(&s.graph, &s.frames, buf).and_then(|out| {
             // The graph has read the DMA-BUF only when the GPU is done.
             self.va.sync(&out)?;
             Ok(out)
@@ -273,8 +314,8 @@ impl VaapiImporter {
             // failed run left in the graph could be old (and could
             // hold fds that the caller closes): remove them.
             Err(_) => {
-                if let Some((graph, ..)) = &self.state {
-                    graph.discard();
+                if let Some(s) = &self.state {
+                    s.graph.discard();
                 }
             }
             Ok(_) => {}
@@ -387,5 +428,17 @@ mod tests {
         assert_eq!(first, vec![0, 1]);
         let (index, first) = drm_objects(&[]);
         assert!(index.is_empty() && first.is_empty());
+    }
+
+    #[test]
+    fn filter_chain_adds_scale_only_when_resized() {
+        assert_eq!(
+            filter_chain(1920, 1080, 1920, 1080),
+            "hwmap=derive_device=vaapi,scale_vaapi=format=nv12"
+        );
+        assert_eq!(
+            filter_chain(3840, 2160, 2560, 1440),
+            "hwmap=derive_device=vaapi,scale_vaapi=w=2560:h=1440:format=nv12"
+        );
     }
 }

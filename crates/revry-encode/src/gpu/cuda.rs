@@ -163,8 +163,13 @@ impl CudaImporter {
         })
     }
 
-    pub(super) fn import(&mut self, buf: &DmaBuf<'_>) -> Result<frame::Video, ImportError> {
-        let (w, h) = (buf.width, buf.height);
+    pub(super) fn import(
+        &mut self,
+        buf: &DmaBuf<'_>,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<frame::Video, ImportError> {
+        let (w, h) = (out_w, out_h);
         if self.gl.size() != (w, h) {
             // The texture is about to be deleted. CUDA must drop its
             // registration first.

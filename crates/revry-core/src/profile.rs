@@ -56,7 +56,58 @@ pub struct Recommended {
     pub max_resolution: String,
     pub fps: u32,
     pub buffer_seconds: u32,
+    /// Replay buffer storage target. Only `"ram"` is supported; `"disk"` is
+    /// not implemented yet.
     pub buffer_storage: String,
+}
+
+impl Recommended {
+    /// Maximum `(width, height)` parsed from `max_resolution`.
+    pub fn max_resolution_bounds(&self) -> Option<(u32, u32)> {
+        parse_max_resolution(&self.max_resolution)
+    }
+}
+
+/// Parses a resolution cap label (such as `"1080p"`, `"1440p"`, `"4k"`,
+/// `"2160p"`) into a 16:9 `(width, height)` bounding box.
+pub fn parse_max_resolution(spec: &str) -> Option<(u32, u32)> {
+    let s = spec.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "720p" => Some((1280, 720)),
+        "1080p" => Some((1920, 1080)),
+        "1440p" => Some((2560, 1440)),
+        "4k" | "2160p" => Some((3840, 2160)),
+        _ => {
+            let h = s.strip_suffix('p')?.parse::<u32>().ok()?;
+            if h < 2 {
+                return None;
+            }
+            let h = h & !1;
+            let w = ((u64::from(h) * 16) / 9) as u32 & !1;
+            Some((w.max(2), h))
+        }
+    }
+}
+
+/// Caps `(width, height)` to fit inside `(max_w, max_h)`, keeping aspect
+/// ratio and even output dimensions. Never upscales. Swaps the bounds for
+/// portrait inputs so the long edge matches `max_w`.
+pub fn cap_resolution(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_w < 2 || max_h < 2 {
+        return (width, height);
+    }
+    let (lim_w, lim_h) = if height > width {
+        (max_h, max_w)
+    } else {
+        (max_w, max_h)
+    };
+    if width <= lim_w && height <= lim_h {
+        return (width, height);
+    }
+    let scale = (f64::from(lim_w) / f64::from(width)).min(f64::from(lim_h) / f64::from(height));
+    let out_w = ((f64::from(width) * scale).round() as u32).min(lim_w);
+    let out_h = ((f64::from(height) * scale).round() as u32).min(lim_h);
+    ((out_w & !1).max(2), (out_h & !1).max(2))
 }
 
 /// One GPU profile file.
@@ -260,5 +311,56 @@ mod tests {
         assert_eq!(effective_b_frames(turing, 0), 0);
         assert_eq!(effective_b_frames(turing, 1), 1);
         assert_eq!(effective_b_frames(turing, 4), 2);
+    }
+
+    #[test]
+    fn parses_max_resolution_labels() {
+        assert_eq!(parse_max_resolution("720p"), Some((1280, 720)));
+        assert_eq!(parse_max_resolution("1080p"), Some((1920, 1080)));
+        assert_eq!(parse_max_resolution("1440p"), Some((2560, 1440)));
+        assert_eq!(parse_max_resolution("4k"), Some((3840, 2160)));
+        assert_eq!(parse_max_resolution("4K"), Some((3840, 2160)));
+        assert_eq!(parse_max_resolution("2160p"), Some((3840, 2160)));
+        assert_eq!(parse_max_resolution("900p"), Some((1600, 900)));
+        assert_eq!(parse_max_resolution(""), None);
+        assert_eq!(parse_max_resolution("bogus"), None);
+    }
+
+    #[test]
+    fn caps_resolution_preserving_aspect_and_even_dims() {
+        // 4K -> 1440p and 1080p.
+        assert_eq!(cap_resolution(3840, 2160, 2560, 1440), (2560, 1440));
+        assert_eq!(cap_resolution(3840, 2160, 1920, 1080), (1920, 1080));
+        // 1440p -> 1080p.
+        assert_eq!(cap_resolution(2560, 1440, 1920, 1080), (1920, 1080));
+        // Never upscales when already within the cap.
+        assert_eq!(cap_resolution(1920, 1080, 2560, 1440), (1920, 1080));
+        assert_eq!(cap_resolution(1280, 720, 1920, 1080), (1280, 720));
+        // 16:10 and 21:9 keep aspect and produce even dimensions.
+        assert_eq!(cap_resolution(3840, 2400, 2560, 1440), (2304, 1440));
+        let (w, h) = cap_resolution(3440, 1440, 1920, 1080);
+        assert_eq!((w, h), (1920, 804));
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        // Portrait 4K caps to 1080x1920.
+        assert_eq!(cap_resolution(2160, 3840, 1920, 1080), (1080, 1920));
+        // Odd input scales to even output.
+        let (w, h) = cap_resolution(3840, 1081, 1920, 1080);
+        assert_eq!(w % 2, 0);
+        assert_eq!(h % 2, 0);
+        assert!(w <= 1920 && h <= 1080);
+        // Zero guard.
+        assert_eq!(cap_resolution(0, 0, 1920, 1080), (0, 0));
+    }
+
+    #[test]
+    fn all_profiles_have_valid_max_resolution() {
+        for p in load().profiles() {
+            assert!(
+                p.recommended.max_resolution_bounds().is_some(),
+                "invalid max_resolution in {}",
+                p.architecture.generation
+            );
+        }
     }
 }

@@ -47,6 +47,7 @@ const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_NEAREST: i32 = 0x2600;
+const GL_LINEAR: i32 = 0x2601;
 const GL_RGBA8: i32 = 0x8058;
 const GL_RGBA: u32 = 0x1908;
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
@@ -582,11 +583,11 @@ impl Gl {
         }
     }
 
-    /// Blits `buf` into the target texture. Call `target` first with the
-    /// same size. GL queues the blit; a CUDA map of the target waits for
-    /// it. The first frame of a buffer imports the buffer (an EGLImage);
-    /// later frames of the same buffer reuse the import. The context is
-    /// current.
+    /// Blits `buf` into the target texture, scaling to the target texture size
+    /// when it differs from `buf`. Call `target` first. GL queues the blit; a
+    /// CUDA map of the target waits for it. The first frame of a buffer imports
+    /// the buffer (an EGLImage); later frames of the same buffer reuse the
+    /// import. The context is current.
     fn blit_current(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
         self.blits += 1;
         self.drop_idle_images();
@@ -611,24 +612,19 @@ impl Gl {
         self.images[index].used = self.blits;
         let fbo = self.images[index].fbo;
         let f = &self.fns;
-        let (w, h) = (buf.width as i32, buf.height as i32);
+        let (sw, sh) = (buf.width as i32, buf.height as i32);
+        let (dw, dh) = (self.size.0 as i32, self.size.1 as i32);
+        let filter = if (sw, sh) == (dw, dh) {
+            GL_NEAREST as u32
+        } else {
+            GL_LINEAR as u32
+        };
         // SAFETY: the context is current; both framebuffers are complete
         // framebuffers of this context.
         let r = unsafe {
             (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, fbo);
             (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
-            (f.blit_framebuffer)(
-                0,
-                0,
-                w,
-                h,
-                0,
-                0,
-                w,
-                h,
-                GL_COLOR_BUFFER_BIT,
-                GL_NEAREST as u32,
-            );
+            (f.blit_framebuffer)(0, 0, sw, sh, 0, 0, dw, dh, GL_COLOR_BUFFER_BIT, filter);
             (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
             (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
             self.gl_error("DMA-BUF blit")

@@ -31,7 +31,7 @@ use crossbeam_channel::{Receiver as FrameRx, RecvTimeoutError, Sender as FrameTx
 use revry_audio::{AudioCapture, AudioChunk, Mixer, RoutingRules, Track};
 pub use revry_capture::Cancel;
 use revry_capture::frame::{drm, monotonic_ns};
-use revry_capture::x11::X11Capture;
+use revry_capture::x11::{MonitorSelect, X11Capture};
 use revry_capture::{
     CaptureConfig, CaptureError, CaptureSource, CapturedFrame, DmaBufFormats, FrameData, FramePacer,
 };
@@ -87,8 +87,8 @@ pub struct PipelineSpec {
     pub routing: RoutingRules,
     pub audio_bitrate: u32,
     pub source: Source,
-    /// Zero-based monitor index from `capture.monitor`. `None`: active.
-    pub monitor: Option<usize>,
+    /// X11 monitor selection from `capture.monitor`. Ignored on Wayland.
+    pub monitor: MonitorSelect,
     /// Allowlist app names from `capture.apps`, used as Wayland focus fallback.
     pub allowlist_apps: Vec<String>,
 }
@@ -295,6 +295,18 @@ impl Pipeline {
             streams.push(Some(enc.stream_params().clone()));
             audio_encoders.push((*t, enc));
         }
+        if !spec
+            .profile
+            .recommended
+            .buffer_storage
+            .eq_ignore_ascii_case("ram")
+        {
+            log::warn!(
+                "profile buffer_storage '{}' is not supported yet; using RAM",
+                spec.profile.recommended.buffer_storage
+            );
+        }
+        let max_resolution = spec.profile.recommended.max_resolution_bounds();
         let candidates = candidates(&spec.profile, u32::MAX, spec.preference)
             .map_err(|e| format!("encoder candidates: {e}"))?;
         let handle = BufferHandle::new(buffer, streams);
@@ -313,20 +325,10 @@ impl Pipeline {
             Source::Capture => {
                 let fps = spec.profile.recommended.fps;
                 let mut cap = CaptureSource::detect(CaptureConfig { fps })?;
-                if let Some(index) = spec.monitor {
-                    if matches!(cap, CaptureSource::X11(_)) {
-                        match crate::monitor::x11_region(index) {
-                            Some(r) => cap = CaptureSource::X11(X11Capture::new(fps, Some(r))),
-                            None => log::warn!(
-                                "capture.monitor: monitor {} not found; capture the whole screen",
-                                index + 1
-                            ),
-                        }
-                    } else {
-                        log::warn!(
-                            "capture.monitor: the portal dialog picks the monitor on Wayland"
-                        );
-                    }
+                if matches!(cap, CaptureSource::X11(_)) {
+                    cap = CaptureSource::X11(X11Capture::with_monitor(fps, spec.monitor));
+                } else if matches!(spec.monitor, MonitorSelect::Index(_)) {
+                    log::warn!("capture.monitor: the portal dialog picks the monitor on Wayland");
                 }
                 importer = open_importer(spec, &mut cap);
                 cap.start(frame_tx, cancel)?;
@@ -362,6 +364,7 @@ impl Pipeline {
                 &frame_rx,
                 &candidates,
                 fps,
+                max_resolution,
                 importer,
                 &h,
                 &f,
@@ -439,13 +442,14 @@ fn open_importer(spec: &PipelineSpec, cap: &mut CaptureSource) -> Option<Importe
         return None;
     }
     let vendor = spec.profile.architecture.vendor;
-    let importer = match Importer::open(vendor) {
+    let mut importer = match Importer::open(vendor) {
         Ok(i) => i,
         Err(e) => {
             log::info!("DMA-BUF import is off ({vendor:?}: {e}); capture uses SHM");
             return None;
         }
     };
+    importer.set_max_resolution(spec.profile.recommended.max_resolution_bounds());
     let formats = DmaBufFormats::query(|fourcc| importer.modifiers(fourcc));
     if formats.is_empty() {
         log::info!("DMA-BUF import is off: no importable modifier; capture uses SHM");
@@ -561,6 +565,7 @@ const MAX_CATCH_UP_SECONDS: u64 = 1;
 struct VideoSink<'a> {
     candidates: &'a [revry_encode::Candidate],
     fps: u32,
+    max_resolution: Option<(u32, u32)>,
     encoder: Option<Encoder>,
     handle: &'a BufferHandle,
     err_log: RateLog,
@@ -592,14 +597,27 @@ impl VideoSink<'_> {
         }
         if self.encoder.is_none() {
             let fps = self.fps;
+            let (out_w, out_h) = match (&input, self.max_resolution) {
+                (Input::Cpu(_), Some((mw, mh))) => {
+                    revry_core::cap_resolution(width, height, mw, mh)
+                }
+                _ => (width, height),
+            };
             let opened = match &input {
-                Input::Cpu(_) => Encoder::open(self.candidates, width, height, fps),
+                Input::Cpu(_) => {
+                    Encoder::open_scaled(self.candidates, width, height, out_w, out_h, fps)
+                }
                 Input::Gpu(g) => Encoder::open_gpu(self.candidates, g, fps),
             };
             match opened {
                 Ok(e) => {
+                    let size = if (out_w, out_h) != (width, height) {
+                        format!("{width}x{height} -> {out_w}x{out_h}")
+                    } else {
+                        format!("{out_w}x{out_h}")
+                    };
                     log::info!(
-                        "video: {} {width}x{height} @ {fps}{}",
+                        "video: {} {size} @ {fps}{}",
                         e.candidate().encoder,
                         if e.is_gpu() { " (GPU frames)" } else { "" }
                     );
@@ -815,10 +833,12 @@ impl VideoLoop<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_loop(
     rx: &FrameRx<CapturedFrame>,
     candidates: &[revry_encode::Candidate],
     fps: u32,
+    max_resolution: Option<(u32, u32)>,
     importer: Option<Importer>,
     handle: &BufferHandle,
     flags: &Flags,
@@ -828,6 +848,7 @@ fn video_loop(
         sink: VideoSink {
             candidates,
             fps,
+            max_resolution,
             encoder: None,
             handle,
             err_log: RateLog::new(Duration::from_secs(5)),

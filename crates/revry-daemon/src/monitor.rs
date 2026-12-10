@@ -1,5 +1,7 @@
 //! Monitor choice from `capture.monitor`.
 
+use revry_capture::x11::MonitorSelect;
+
 /// Zero-based index of a monitor number from 1. `active` (and any text
 /// that is not a number from 1) gives `None`.
 pub fn parse_index(monitor: &str) -> Option<usize> {
@@ -10,21 +12,13 @@ pub fn parse_index(monitor: &str) -> Option<usize> {
         .and_then(|n| n.checked_sub(1))
 }
 
-/// The area of the monitor `index` in X11 root coordinates, from RandR.
-pub fn x11_region(index: usize) -> Option<revry_capture::x11::Region> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::randr::ConnectionExt;
-
-    let (conn, screen) = x11rb::connect(None).ok()?;
-    let root = conn.setup().roots[screen].root;
-    let monitors = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
-    let m = monitors.monitors.get(index)?;
-    Some(revry_capture::x11::Region {
-        x: m.x,
-        y: m.y,
-        width: m.width,
-        height: m.height,
-    })
+/// Maps `capture.monitor` to an X11 monitor selection (`Index` for 1-based
+/// numbers, `Active` for `"active"` or any other text).
+pub fn parse_select(monitor: &str) -> MonitorSelect {
+    match parse_index(monitor) {
+        Some(i) => MonitorSelect::Index(i),
+        None => MonitorSelect::Active,
+    }
 }
 
 #[cfg(test)]
@@ -38,5 +32,13 @@ mod tests {
         assert_eq!(parse_index("active"), None);
         assert_eq!(parse_index("0"), None);
         assert_eq!(parse_index(""), None);
+    }
+
+    #[test]
+    fn parses_monitor_select() {
+        assert_eq!(parse_select("1"), MonitorSelect::Index(0));
+        assert_eq!(parse_select("2"), MonitorSelect::Index(1));
+        assert_eq!(parse_select("active"), MonitorSelect::Active);
+        assert_eq!(parse_select("0"), MonitorSelect::Active);
     }
 }
