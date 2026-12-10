@@ -196,7 +196,7 @@ impl Encoder {
         for c in candidates {
             // CPU frames for VA-API go through an upload frames context.
             let upload = match (gpu_input, c.backend) {
-                (None, Backend::Vaapi) => match gpu::vaapi_upload_frames(width, height) {
+                (None, Backend::Vaapi) => match gpu::vaapi_upload_frames(c.vendor, width, height) {
                     Ok(f) => Some(f),
                     Err(e) => {
                         attempts.push(format!("{}: {e}", c.encoder));
@@ -462,6 +462,7 @@ mod tests {
             },
             backend: Backend::Software,
             codec: Codec::Av1,
+            vendor: revry_core::Vendor::Nvidia,
             option_sets: vec![],
         };
         let opts: EncoderOptions = if name == "libsvtav1" {

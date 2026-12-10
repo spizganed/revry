@@ -420,10 +420,19 @@ pub(super) struct Gl {
     blits: u64,
 }
 
-// SAFETY: the context is made current on the calling thread at the start
-// of each method (`make_current`). The owner uses it from one thread at a
-// time.
+// SAFETY: the context is only current while a `GlCurrent` guard lives on
+// the calling thread and is released on drop. The owner uses it from one
+// thread at a time.
 unsafe impl Send for Gl {}
+
+/// Holds the EGL context current on this thread and releases it on drop.
+pub(super) struct GlCurrent<'a>(&'a mut Gl);
+
+impl Drop for GlCurrent<'_> {
+    fn drop(&mut self) {
+        self.0.release_current();
+    }
+}
 
 impl Gl {
     pub(super) fn new(display: Display) -> Result<Self, ImportError> {
@@ -480,15 +489,14 @@ impl Gl {
             images: Vec::new(),
             blits: 0,
         };
-        gl.make_current()?;
-        // SAFETY: the context is current; each out pointer has room for 1 name.
-        unsafe {
-            (gl.fns.gen_textures)(1, &mut gl.target);
-            (gl.fns.gen_framebuffers)(1, &mut gl.draw_fbo);
+        {
+            let cur = gl.current()?;
+            // SAFETY: the context is current; each out pointer has room for 1 name.
+            unsafe {
+                (cur.0.fns.gen_textures)(1, &mut cur.0.target);
+                (cur.0.fns.gen_framebuffers)(1, &mut cur.0.draw_fbo);
+            }
         }
-        // The owner can move the importer to another thread. A context can
-        // be current on one thread only, so release it here.
-        gl.release_current();
         Ok(gl)
     }
 
@@ -512,7 +520,13 @@ impl Gl {
         self.size
     }
 
-    pub(super) fn make_current(&self) -> Result<(), ImportError> {
+    /// Makes the context current on this thread until the guard drops.
+    pub(super) fn current(&mut self) -> Result<GlCurrent<'_>, ImportError> {
+        self.make_current()?;
+        Ok(GlCurrent(self))
+    }
+
+    fn make_current(&self) -> Result<(), ImportError> {
         self.bind_api()?;
         let egl = &self.display.egl;
         // SAFETY: surfaceless make current (EGL_KHR_surfaceless_context) of
@@ -546,58 +560,23 @@ impl Gl {
         };
     }
 
-    /// Makes the target texture `width` x `height` (RGBA8) if its size is
-    /// different. Returns the GL name of the target texture and `true` if
-    /// it is new (the caller registers it with CUDA again).
-    pub(super) fn target(&mut self, width: u32, height: u32) -> Result<(u32, bool), ImportError> {
-        if self.size == (width, height) {
-            return Ok((self.target, false));
-        }
-        self.make_current()?;
-        let f = &self.fns;
-        // SAFETY: the context is current. A new texture name drops the
-        // old storage. No mipmaps: the texture is complete with NEAREST,
-        // which CUDA needs to register it.
-        unsafe {
-            (f.delete_textures)(1, &self.target);
-            (f.gen_textures)(1, &mut self.target);
-            (f.bind_texture)(GL_TEXTURE_2D, self.target);
-            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            (f.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA8,
-                width as i32,
-                height as i32,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
-            (f.bind_texture)(GL_TEXTURE_2D, 0);
-            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, self.draw_fbo);
-            (f.framebuffer_texture_2d)(
-                GL_DRAW_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                self.target,
-                0,
-            );
-            let status = (f.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
-            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                return err(format!("target framebuffer status {status:#x}"));
+    fn drain_gl_errors(&self) -> u32 {
+        let mut first = 0;
+        for _ in 0..64 {
+            // SAFETY: the context is current.
+            let e = unsafe { (self.fns.get_error)() };
+            if e == 0 {
+                break;
             }
-            self.gl_error("target texture")?;
+            if first == 0 {
+                first = e;
+            }
         }
-        self.size = (width, height);
-        Ok((self.target, true))
+        first
     }
 
     fn gl_error(&self, what: &str) -> Result<(), ImportError> {
-        // SAFETY: the context is current.
-        match unsafe { (self.fns.get_error)() } {
+        match self.drain_gl_errors() {
             0 => Ok(()),
             e => err(format!("{what}: GL error {e:#x}")),
         }
@@ -606,9 +585,9 @@ impl Gl {
     /// Blits `buf` into the target texture. Call `target` first with the
     /// same size. GL queues the blit; a CUDA map of the target waits for
     /// it. The first frame of a buffer imports the buffer (an EGLImage);
-    /// later frames of the same buffer reuse the import.
-    pub(super) fn blit(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
-        self.make_current()?;
+    /// later frames of the same buffer reuse the import. The context is
+    /// current.
+    fn blit_current(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
         self.blits += 1;
         self.drop_idle_images();
         let key = ImageKey::of(buf);
@@ -713,11 +692,15 @@ impl Gl {
             (f.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
             status
         };
-        if status != GL_FRAMEBUFFER_COMPLETE {
+        let gl_err = self.drain_gl_errors();
+        if status != GL_FRAMEBUFFER_COMPLETE || gl_err != 0 {
             self.destroy_image(out);
-            return Err(ImportError::rejected(format!(
-                "DMA-BUF framebuffer status {status:#x}"
-            )));
+            let msg = if status != GL_FRAMEBUFFER_COMPLETE {
+                format!("DMA-BUF framebuffer status {status:#x}")
+            } else {
+                format!("DMA-BUF import GL error {gl_err:#x}")
+            };
+            return Err(ImportError::rejected(msg));
         }
         Ok(out)
     }
@@ -749,21 +732,78 @@ impl Gl {
     }
 }
 
+impl GlCurrent<'_> {
+    /// Makes the target texture `width` x `height` (RGBA8) if its size is
+    /// different. Returns the GL name of the target texture and `true` if
+    /// it is new (the caller registers it with CUDA again).
+    pub(super) fn target(&mut self, width: u32, height: u32) -> Result<(u32, bool), ImportError> {
+        let gl = &mut *self.0;
+        if gl.size == (width, height) {
+            return Ok((gl.target, false));
+        }
+        // Clear size before replacing the texture so a failed resize does not
+        // leave a stale size pointing at an incomplete texture.
+        gl.size = (0, 0);
+        let f = &gl.fns;
+        // SAFETY: the context is current. A new texture name drops the
+        // old storage. No mipmaps: the texture is complete with NEAREST,
+        // which CUDA needs to register it.
+        unsafe {
+            (f.delete_textures)(1, &gl.target);
+            (f.gen_textures)(1, &mut gl.target);
+            (f.bind_texture)(GL_TEXTURE_2D, gl.target);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (f.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (f.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                width as i32,
+                height as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            (f.bind_texture)(GL_TEXTURE_2D, 0);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, gl.draw_fbo);
+            (f.framebuffer_texture_2d)(
+                GL_DRAW_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_TEXTURE_2D,
+                gl.target,
+                0,
+            );
+            let status = (f.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
+            (f.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
+            if status != GL_FRAMEBUFFER_COMPLETE {
+                gl.drain_gl_errors();
+                return err(format!("target framebuffer status {status:#x}"));
+            }
+            gl.gl_error("target texture")?;
+        }
+        gl.size = (width, height);
+        Ok((gl.target, true))
+    }
+
+    /// Blits `buf` into the target texture.
+    pub(super) fn blit(&mut self, buf: &DmaBuf<'_>) -> Result<(), ImportError> {
+        self.0.blit_current(buf)
+    }
+}
+
 impl Drop for Gl {
     fn drop(&mut self) {
-        if self.make_current().is_ok() {
-            for image in std::mem::take(&mut self.images) {
-                self.destroy_image(image);
+        if let Ok(cur) = self.current() {
+            for image in std::mem::take(&mut cur.0.images) {
+                cur.0.destroy_image(image);
             }
             // SAFETY: the context is current; the names belong to it.
             unsafe {
-                (self.fns.delete_framebuffers)(1, &self.draw_fbo);
-                (self.fns.delete_textures)(1, &self.target);
+                (cur.0.fns.delete_framebuffers)(1, &cur.0.draw_fbo);
+                (cur.0.fns.delete_textures)(1, &cur.0.target);
             }
         }
-        // The API binding is per thread: bind it here, on the thread that
-        // drops the importer, so the release works.
-        self.release_current();
         let egl = &self.display.egl;
         // SAFETY: the context is a context of `dpy` and not current.
         unsafe { (egl.destroy_context)(self.display.dpy, self.ctx) };

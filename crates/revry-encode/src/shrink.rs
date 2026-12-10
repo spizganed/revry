@@ -16,13 +16,12 @@
 //! candidate gets the job rate control on top (`with_rate`). `Auto` has no
 //! software candidate: the spec allows software only on user request.
 //!
-//! VA-API needs a hardware frames context (see `encoder.rs`). Until that
-//! exists, Shrink skips VA-API candidates. With no other candidate,
-//! `shrink` fails with `NoEncoder` before it makes a file. `has_encoder`
-//! tells this up front.
+//! VA-API uses a hardware frames context (`gpu::vaapi_upload_frames`) and
+//! uploads decoded CPU frames in NV12 format.
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ff::format::Pixel;
@@ -33,6 +32,7 @@ use revry_core::GpuProfile;
 
 use crate::backend::{Backend, BackendPreference, Candidate, Codec, EncoderOptions, candidates};
 use crate::frame::{EncodedPacket, TIME_BASE_DEN};
+use crate::gpu::{self, BufRef};
 use crate::mix::Mixer;
 use crate::mux::{Container, add_copy_stream, copied_metadata, stream_metadata};
 use crate::{EncodeError, init};
@@ -599,10 +599,12 @@ impl Out {
     }
 }
 
-/// Video: decoder, scaler and encoder.
-struct VideoPipe {
+/// Video: decoder, scaler, optional VA-API uploader and encoder.
+struct VideoPipe<'a> {
     dec: decoder::Video,
     enc: encoder::Video,
+    /// VA-API frames context for CPU-frame upload when encoding with VA-API.
+    upload: Option<&'a BufRef>,
     /// The scaler and the input (format, width, height) it was built for.
     scaler: Option<((Pixel, u32, u32), scaling::Context)>,
     in_tb: Rational,
@@ -617,7 +619,7 @@ struct VideoPipe {
     last_ns: i64,
 }
 
-impl VideoPipe {
+impl VideoPipe<'_> {
     fn send(&mut self, pkt: &ff::Packet, out: &mut Option<Out>) -> Result<(), ShrinkError> {
         self.dec.send_packet(pkt)?;
         self.drain_dec(out)
@@ -676,10 +678,16 @@ impl VideoPipe {
             && f.width() == self.width
             && f.height() == self.height;
         if same {
-            f.set_pts(Some(pts));
-            // The decoder picture type would force the frame type.
-            f.set_kind(ff::picture::Type::None);
-            self.enc.send_frame(&*f)?;
+            if let Some(frames) = self.upload {
+                let mut hw = gpu::upload(frames, f).map_err(|e| EncodeError::Hw(e.msg))?;
+                hw.set_pts(Some(pts));
+                self.enc.send_frame(&hw)?;
+            } else {
+                f.set_pts(Some(pts));
+                // The decoder picture type would force the frame type.
+                f.set_kind(ff::picture::Type::None);
+                self.enc.send_frame(&*f)?;
+            }
         } else {
             let key = (f.format(), f.width(), f.height());
             if self.scaler.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -698,8 +706,14 @@ impl VideoPipe {
             if let Some((_, s)) = self.scaler.as_mut() {
                 s.run(f, &mut dst)?;
             }
-            dst.set_pts(Some(pts));
-            self.enc.send_frame(&dst)?;
+            if let Some(frames) = self.upload {
+                let mut hw = gpu::upload(frames, &dst).map_err(|e| EncodeError::Hw(e.msg))?;
+                hw.set_pts(Some(pts));
+                self.enc.send_frame(&hw)?;
+            } else {
+                dst.set_pts(Some(pts));
+                self.enc.send_frame(&dst)?;
+            }
         }
         self.drain_enc(out)
     }
@@ -722,6 +736,8 @@ impl VideoPipe {
     }
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Temporary directory for the 2-pass stats. It goes away on drop.
 struct TempDir(PathBuf);
 
@@ -730,9 +746,19 @@ impl TempDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let p = std::env::temp_dir().join(format!("revry-shrink-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&p).map_err(|e| ShrinkError::BadInput(format!("temp dir: {e}")))?;
-        Ok(Self(p))
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("revry-shrink-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(ShrinkError::BadInput(format!("temp dir: {e}"))),
+            }
+        }
+        Err(ShrinkError::BadInput(
+            "temp dir: could not allocate unique directory".into(),
+        ))
     }
 }
 
@@ -780,6 +806,7 @@ fn open_video(
     height: u32,
     fps: Rational,
     fmt: Pixel,
+    upload: Option<&BufRef>,
 ) -> Result<encoder::Video, ff::Error> {
     let codec = encoder::find_by_name(c.encoder).ok_or(ff::Error::EncoderNotFound)?;
     let mut enc = codec::context::Context::new_with_codec(codec)
@@ -787,7 +814,18 @@ fn open_video(
         .video()?;
     enc.set_width(width);
     enc.set_height(height);
-    enc.set_format(fmt);
+    match upload {
+        Some(frames) => {
+            enc.set_format(Pixel::VAAPI);
+            let r = frames
+                .new_ref()
+                .map_err(|_| ff::Error::from(ff::ffi::AVERROR(ff::ffi::ENOMEM)))?;
+            // SAFETY: the context is valid and not open. It takes ownership
+            // of the new reference and frees it on close.
+            unsafe { (*enc.as_mut_ptr()).hw_frames_ctx = r.into_raw() };
+        }
+        None => enc.set_format(fmt),
+    }
     enc.set_time_base(ENC_TB);
     enc.set_frame_rate(Some(fps));
     enc.set_flags(codec::Flags::GLOBAL_HEADER);
@@ -823,6 +861,7 @@ fn run_pass(
     input: &Path,
     probe: &Probe,
     venc: encoder::Video,
+    upload: Option<&BufRef>,
     output: Option<(&Path, Container)>,
     audio_kbps: u32,
     vfmt: Pixel,
@@ -844,6 +883,7 @@ fn run_pass(
         let vpipe = VideoPipe {
             dec,
             enc: venc,
+            upload,
             scaler: None,
             in_tb: tbs[probe.video],
             origin_pts: probe.origin_ns.rescale(NS, tbs[probe.video]),
@@ -928,8 +968,8 @@ fn container_header(c: Container) -> Dictionary<'static> {
 
 /// Candidates that Shrink can run, or the reason for each one it skips.
 ///
-/// Shrink writes H.264 only. It has software frames only, so it skips VA-API. It never falls
-/// back to a software encoder in `Auto`.
+/// Shrink writes H.264 only. It never falls back to a software encoder in
+/// `Auto`.
 fn usable(
     profile: &GpuProfile,
     preference: BackendPreference,
@@ -940,9 +980,6 @@ fn usable(
         if c.codec != Codec::H264 {
             // The output plays in Discord, browsers and phones: H.264 only.
             skipped.push(format!("{}: Shrink writes H.264", c.encoder));
-        } else if c.backend == Backend::Vaapi {
-            // VA-API needs hardware frames. Shrink has software frames only.
-            skipped.push(format!("{}: needs a hardware frames context", c.encoder));
         } else if encoder::find_by_name(c.encoder).is_none() {
             skipped.push(format!("{}: not in this FFmpeg build", c.encoder));
         } else {
@@ -959,8 +996,7 @@ fn usable(
 }
 
 /// Whether Shrink has an encoder for `profile`. A cheap check with no file
-/// access: callers can reject a job up front. `false` for AMD and Intel
-/// in `Auto`, because VA-API Shrink is not built yet.
+/// access: callers can reject a job up front.
 pub fn has_encoder(profile: &GpuProfile, preference: BackendPreference) -> bool {
     init().is_ok() && usable(profile, preference).is_ok()
 }
@@ -982,7 +1018,7 @@ pub fn shrink(
     usable(&opts.profile, opts.backend)?;
     // Write to a temporary file next to `output`. An existing `output` stays
     // until the job succeeds, and the rename replaces it in one step.
-    let tmp = temp_output(output);
+    let tmp = temp_output(output)?;
     let r = shrink_inner(input, &tmp, opts, progress, cancel).and_then(|report| {
         std::fs::rename(&tmp, output)
             .map_err(|e| ShrinkError::BadInput(format!("rename to {}: {e}", output.display())))?;
@@ -994,14 +1030,32 @@ pub fn shrink(
     r
 }
 
-/// A hidden temporary path in the folder of `output`. Same file system, so
-/// the final rename is atomic.
-fn temp_output(output: &Path) -> PathBuf {
+/// A unique hidden temporary file in the folder of `output`. Same file system,
+/// so the final rename is atomic.
+fn temp_output(output: &Path) -> Result<PathBuf, ShrinkError> {
     let name = output.file_name().map_or_else(
         || "shrink".to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    output.with_file_name(format!(".{name}.{}.part", std::process::id()))
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = output.with_file_name(format!(".{name}.{pid}.{seq}.part"));
+        match OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(ShrinkError::BadInput(format!(
+                    "create {}: {e}",
+                    p.display()
+                )));
+            }
+        }
+    }
+    Err(ShrinkError::BadInput(format!(
+        "create temp file for {}: already exists",
+        output.display()
+    )))
 }
 
 fn shrink_inner(
@@ -1066,6 +1120,17 @@ fn shrink_inner(
     let stats = stats.to_string_lossy().into_owned();
     let mut attempts = Vec::new();
     for c in &cands {
+        let upload = if c.backend == Backend::Vaapi {
+            match gpu::vaapi_upload_frames(c.vendor, cw, ch) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    attempts.push(format!("{}: {e}", c.encoder));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let two_pass = c.backend == Backend::Software && matches!(rate, Rate::Vbr { .. });
         let fmt = match c.backend {
             Backend::Software => Pixel::YUV420P,
@@ -1097,7 +1162,7 @@ fn shrink_inner(
             for (retry, &(base, span)) in TRY_SPANS.iter().enumerate() {
                 let span = if size.is_some() { span } else { 1.0 };
                 let o1 = opts_for(rate, first_pass);
-                let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt) {
+                let venc = match open_video(c, &o1, cw, ch, probe.fps, fmt, upload.as_ref()) {
                     Ok(v) => v,
                     Err(e) if retry == 0 => {
                         attempts.push(format!("{} {:?}: {e}", c.encoder, o1));
@@ -1115,17 +1180,27 @@ fn shrink_inner(
                 prog.span = if two_pass { span / 2.0 } else { span };
                 if two_pass {
                     run_pass(
-                        input, &probe, venc, None, audio_kbps, fmt, cancel, &mut prog,
+                        input,
+                        &probe,
+                        venc,
+                        upload.as_ref(),
+                        None,
+                        audio_kbps,
+                        fmt,
+                        cancel,
+                        &mut prog,
                     )?;
                     prog.base = base + span / 2.0;
                     let o2 = opts_for(rate, Pass::Second);
-                    let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt).map_err(|e| {
-                        EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)])
-                    })?;
+                    let venc2 = open_video(c, &o2, cw, ch, probe.fps, fmt, upload.as_ref())
+                        .map_err(|e| {
+                            EncodeError::NoEncoder(vec![format!("{} pass 2: {e}", c.encoder)])
+                        })?;
                     run_pass(
                         input,
                         &probe,
                         venc2,
+                        upload.as_ref(),
                         Some((output, opts.container)),
                         audio_kbps,
                         fmt,
@@ -1137,6 +1212,7 @@ fn shrink_inner(
                         input,
                         &probe,
                         venc,
+                        upload.as_ref(),
                         Some((output, opts.container)),
                         audio_kbps,
                         fmt,
@@ -1367,5 +1443,22 @@ mod tests {
         );
         assert_eq!(get(&s, "crf"), Some("23"));
         assert_eq!(get(&s, "x264-params"), None);
+    }
+
+    #[test]
+    fn temp_output_and_temp_dir_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("clip.mp4");
+        let t1 = temp_output(&out).unwrap();
+        let t2 = temp_output(&out).unwrap();
+        assert_ne!(t1, t2);
+        assert!(t1.exists());
+        assert!(t2.exists());
+
+        let d1 = TempDir::new().unwrap();
+        let d2 = TempDir::new().unwrap();
+        assert_ne!(d1.0, d2.0);
+        assert!(d1.0.is_dir());
+        assert!(d2.0.is_dir());
     }
 }

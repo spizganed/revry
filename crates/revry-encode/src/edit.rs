@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff::{Rational, Rescale, format, media};
 use ffmpeg_next as ff;
@@ -134,14 +134,7 @@ pub fn export(
         return Err(EncodeError::BadRange(a, b).into());
     }
     check_paths(input, output)?;
-    let part = part_path(output);
-    // A stale file of an old crash is not ours to keep.
-    let _ = std::fs::remove_file(&part);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-        .map_err(|e| ExportError::io(format!("create {}", part.display()), e))?;
+    let part = create_part_file(output)?;
 
     let result = run(
         input,
@@ -151,17 +144,7 @@ pub fn export(
         progress,
         cancel,
     )
-    .and_then(|()| {
-        // Another process can make `output` after the first check.
-        if output.exists() {
-            return Err(ExportError::io(
-                output.display().to_string(),
-                io::ErrorKind::AlreadyExists.into(),
-            ));
-        }
-        std::fs::rename(&part, output)
-            .map_err(|e| ExportError::io(format!("rename to {}", output.display()), e))
-    });
+    .and_then(|()| publish_no_overwrite(&part, output));
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     } else {
@@ -200,13 +183,55 @@ fn check_paths(input: &Path, output: &Path) -> Result<(), ExportError> {
     Ok(())
 }
 
-/// `.<name>.part` next to `output`.
-fn part_path(output: &Path) -> PathBuf {
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Create a unique `.<name>.<pid>.<seq>.part` file next to `output`.
+fn create_part_file(output: &Path) -> Result<PathBuf, ExportError> {
     let name = output
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "export".into());
-    output.with_file_name(format!(".{name}.part"))
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let part = output.with_file_name(format!(".{name}.{pid}.{seq}.part"));
+        match OpenOptions::new().write(true).create_new(true).open(&part) {
+            Ok(_) => return Ok(part),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ExportError::io(format!("create {}", part.display()), e)),
+        }
+    }
+    Err(ExportError::io(
+        format!("create temp file for {}", output.display()),
+        io::ErrorKind::AlreadyExists.into(),
+    ))
+}
+
+/// Publish `part` to `output` without overwriting an existing file or symlink.
+fn publish_no_overwrite(part: &Path, output: &Path) -> Result<(), ExportError> {
+    match std::fs::hard_link(part, output) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(ExportError::io(output.display().to_string(), e))
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            if output.symlink_metadata().is_ok() {
+                return Err(ExportError::io(
+                    output.display().to_string(),
+                    io::ErrorKind::AlreadyExists.into(),
+                ));
+            }
+            std::fs::rename(part, output)
+                .map_err(|e| ExportError::io(format!("rename to {}", output.display()), e))
+        }
+        Err(e) => Err(ExportError::io(
+            format!("publish to {}", output.display()),
+            e,
+        )),
+    }
 }
 
 /// What happens to one input stream.
@@ -455,4 +480,45 @@ fn write_encoded(
     pkt.set_position(-1);
     pkt.write_interleaved(octx)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_part_file_is_unique_and_preserves_existing_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clip.mkv");
+        let existing = dir.path().join(".clip.mkv.part");
+        std::fs::write(&existing, b"keep").unwrap();
+
+        let p1 = create_part_file(&output).unwrap();
+        let p2 = create_part_file(&output).unwrap();
+        assert_ne!(p1, p2);
+        assert_ne!(p1, existing);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn publish_no_overwrite_rejects_existing_and_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join(".out.part");
+        std::fs::write(&part, b"new").unwrap();
+
+        let existing = dir.path().join("existing.mkv");
+        std::fs::write(&existing, b"old").unwrap();
+        assert!(publish_no_overwrite(&part, &existing).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+
+        let dangling = dir.path().join("dangling.mkv");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        assert!(publish_no_overwrite(&part, &dangling).is_err());
+        assert!(dangling.symlink_metadata().is_ok());
+
+        let fresh = dir.path().join("fresh.mkv");
+        publish_no_overwrite(&part, &fresh).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new");
+        assert!(!part.exists());
+    }
 }

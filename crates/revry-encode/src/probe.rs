@@ -36,7 +36,9 @@ pub fn probe(vendor: Vendor) -> Option<EncoderCaps> {
             Vendor::Nvidia => Backend::Nvenc,
             Vendor::Amd | Vendor::Intel => Backend::Vaapi,
         };
-        let caps = caps_from(vendor, |codec, bframes| opens(backend, codec, bframes));
+        let caps = caps_from(vendor, |codec, bframes| {
+            opens(vendor, backend, codec, bframes)
+        });
         match &caps {
             Some(c) => log::info!("encoder probe: {c:?}"),
             None => log::warn!("encoder probe: no hardware encoder opened"),
@@ -75,7 +77,7 @@ fn caps_from(vendor: Vendor, mut opens: impl FnMut(Codec, u32) -> bool) -> Optio
 
 /// `true` if the encoder opens with `b_frames` B-frames. The encoder
 /// closes when this returns.
-fn opens(backend: Backend, codec: Codec, b_frames: u32) -> bool {
+fn opens(vendor: Vendor, backend: Backend, codec: Codec, b_frames: u32) -> bool {
     let Some(encoder) = encoder_name(backend, codec) else {
         return false;
     };
@@ -84,6 +86,7 @@ fn opens(backend: Backend, codec: Codec, b_frames: u32) -> bool {
         encoder,
         backend,
         codec,
+        vendor,
         option_sets: vec![options],
     };
     let ok = Encoder::open(&[candidate], SIZE, SIZE, 30).is_ok();

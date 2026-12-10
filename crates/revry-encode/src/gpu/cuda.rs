@@ -154,30 +154,13 @@ impl CudaImporter {
         if self.resource.is_null() {
             return Ok(());
         }
-        self.gl.make_current()?;
-        self.with_ctx(|s| {
+        let _gl = self.gl.current()?;
+        with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
             // SAFETY: the resource is registered and not mapped.
-            unsafe { (s.cuda.unregister)(s.resource) };
-            s.resource = std::ptr::null_mut();
+            unsafe { (self.cuda.unregister)(self.resource) };
+            self.resource = std::ptr::null_mut();
             Ok(())
         })
-    }
-
-    /// Runs `f` with the CUDA context current on this thread.
-    fn with_ctx<T>(
-        &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, ImportError>,
-    ) -> Result<T, ImportError> {
-        // SAFETY: `cuda_ctx` lives as long as `device`.
-        check(
-            unsafe { (self.cuda.ctx_push)(self.cuda_ctx) },
-            "cuCtxPushCurrent",
-        )?;
-        let r = f(self);
-        let mut old = std::ptr::null_mut();
-        // SAFETY: pops the context that the push above made current.
-        unsafe { (self.cuda.ctx_pop)(&mut old) };
-        r
     }
 
     pub(super) fn import(&mut self, buf: &DmaBuf<'_>) -> Result<frame::Video, ImportError> {
@@ -187,23 +170,27 @@ impl CudaImporter {
             // registration first.
             self.unregister()?;
         }
-        let (texture, new) = self.gl.target(w, h)?;
-        if new || self.resource.is_null() {
-            self.with_ctx(|s| {
-                // SAFETY: the GL context is current (`target`), and
-                // `texture` is a complete RGBA8 2D texture.
-                check(
-                    unsafe {
-                        (s.cuda.gl_register_image)(
-                            &mut s.resource,
-                            texture,
-                            GL_TEXTURE_2D,
-                            CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY,
-                        )
-                    },
-                    "cuGraphicsGLRegisterImage",
-                )
-            })?;
+        {
+            let mut gl = self.gl.current()?;
+            let (texture, new) = gl.target(w, h)?;
+            if new || self.resource.is_null() {
+                with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
+                    // SAFETY: the GL context is current (`gl`), and
+                    // `texture` is a complete RGBA8 2D texture.
+                    check(
+                        unsafe {
+                            (self.cuda.gl_register_image)(
+                                &mut self.resource,
+                                texture,
+                                GL_TEXTURE_2D,
+                                CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY,
+                            )
+                        },
+                        "cuGraphicsGLRegisterImage",
+                    )
+                })?;
+            }
+            gl.blit(buf)?;
         }
         if !matches!(&self.frames, Some((_, fw, fh)) if (*fw, *fh) == (w, h)) {
             let frames = hw_frames(
@@ -217,20 +204,19 @@ impl CudaImporter {
             )?;
             self.frames = Some((frames, w, h));
         }
-        self.gl.blit(buf)?;
         let mut out = hw_frame(&self.frames.as_ref().expect("frames are set").0)?;
-        self.with_ctx(|s| {
+        with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
             // SAFETY: the resource is registered with the current context.
             // Map waits for the GL blit. The array is valid until unmap.
             // `out` is a CUDA frame of size w x h: `data[0]` is a device
             // pointer with pitch `linesize[0]`.
             unsafe {
                 check(
-                    (s.cuda.map)(1, &mut s.resource, std::ptr::null_mut()),
+                    (self.cuda.map)(1, &mut self.resource, std::ptr::null_mut()),
                     "cuGraphicsMapResources",
                 )?;
                 let mut array = std::ptr::null_mut();
-                let mut r = (s.cuda.mapped_array)(&mut array, s.resource, 0, 0);
+                let mut r = (self.cuda.mapped_array)(&mut array, self.resource, 0, 0);
                 if r == 0 {
                     let f = out.as_mut_ptr();
                     let copy = Memcpy2D {
@@ -251,20 +237,35 @@ impl CudaImporter {
                         width_in_bytes: w as usize * 4,
                         height: h as usize,
                     };
-                    r = (s.cuda.memcpy_2d)(&copy);
+                    r = (self.cuda.memcpy_2d)(&copy);
                     // The DMA-BUF must not be in use when the caller gives
                     // it back to the producer. The copy reads the target,
                     // which the blit wrote, so its end means both are done.
                     if r == 0 {
-                        r = (s.cuda.ctx_synchronize)();
+                        r = (self.cuda.ctx_synchronize)();
                     }
                 }
-                (s.cuda.unmap)(1, &mut s.resource, std::ptr::null_mut());
+                (self.cuda.unmap)(1, &mut self.resource, std::ptr::null_mut());
                 check(r, "CUDA copy")
             }
         })?;
         Ok(out)
     }
+}
+
+/// Runs `f` with `cuda_ctx` current on this thread.
+fn with_cuda_ctx<T>(
+    cuda: &Cuda,
+    cuda_ctx: *mut c_void,
+    f: impl FnOnce() -> Result<T, ImportError>,
+) -> Result<T, ImportError> {
+    // SAFETY: `cuda_ctx` lives as long as the owning device context.
+    check(unsafe { (cuda.ctx_push)(cuda_ctx) }, "cuCtxPushCurrent")?;
+    let r = f();
+    let mut old = std::ptr::null_mut();
+    // SAFETY: pops the context that the push above made current.
+    unsafe { (cuda.ctx_pop)(&mut old) };
+    r
 }
 
 impl Drop for CudaImporter {

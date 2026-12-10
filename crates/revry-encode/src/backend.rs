@@ -76,6 +76,7 @@ pub struct Candidate {
     pub encoder: &'static str,
     pub backend: Backend,
     pub codec: Codec,
+    pub vendor: Vendor,
     /// Option sets to try in order. The first set that opens wins.
     pub option_sets: Vec<EncoderOptions>,
 }
@@ -273,6 +274,7 @@ pub fn candidates(
             encoder,
             backend,
             codec,
+            vendor: profile.architecture.vendor,
             option_sets,
         });
     }
@@ -412,5 +414,19 @@ mod tests {
         let mut p = turing();
         p.recommended.rate_control = "magic".into();
         assert!(candidates(&p, 2, BackendPreference::Auto).is_err());
+    }
+
+    #[test]
+    fn candidates_carry_profile_vendor() {
+        let nv = candidates(&turing(), u32::MAX, BackendPreference::Auto).unwrap();
+        assert!(nv.iter().all(|c| c.vendor == Vendor::Nvidia));
+
+        let amd = candidates(&rdna4(), u32::MAX, BackendPreference::Auto).unwrap();
+        assert!(amd.iter().all(|c| c.vendor == Vendor::Amd));
+
+        let mut intel_p = rdna4();
+        intel_p.architecture.vendor = Vendor::Intel;
+        let intel = candidates(&intel_p, u32::MAX, BackendPreference::Auto).unwrap();
+        assert!(intel.iter().all(|c| c.vendor == Vendor::Intel));
     }
 }

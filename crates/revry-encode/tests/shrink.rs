@@ -293,34 +293,19 @@ fn shrink_applies_the_container_crop() {
     assert_eq!(probe_video_size(&out), (1920, 1080, 0));
 }
 
-/// AMD and Intel run VA-API in `Auto`. Shrink cannot, so it must say so
-/// before it makes a file.
+/// AMD and Intel profiles select VA-API H.264 in `Auto` when FFmpeg has
+/// `h264_vaapi`, and software H.264 in `Software`.
 #[test]
-fn shrink_without_a_usable_encoder_fails_early() {
-    let mut profile = dev_profile(10);
-    profile.architecture.vendor = revry_core::Vendor::Amd;
-    assert!(!revry_encode::has_encoder(
-        &profile,
-        BackendPreference::Auto
-    ));
-    assert!(revry_encode::has_encoder(
-        &profile,
-        BackendPreference::Software
-    ));
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("out.mp4");
-    let r = shrink(
-        &dir.path().join("missing.mkv"),
-        &out,
-        &ShrinkOptions::new(profile, ShrinkTarget::Crf(30)),
-        &mut |_| {},
-        &AtomicBool::new(false),
-    );
-    assert!(matches!(
-        r,
-        Err(ShrinkError::Encode(revry_encode::EncodeError::NoEncoder(_)))
-    ));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+fn vaapi_profiles_have_shrink_encoder() {
+    for vendor in [revry_core::Vendor::Amd, revry_core::Vendor::Intel] {
+        let mut profile = dev_profile(10);
+        profile.architecture.vendor = vendor;
+        assert!(revry_encode::has_encoder(&profile, BackendPreference::Auto));
+        assert!(revry_encode::has_encoder(
+            &profile,
+            BackendPreference::Software
+        ));
+    }
 }
 
 /// A profile with HEVC still gives H.264: the file must play in Discord.

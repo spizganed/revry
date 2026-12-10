@@ -276,12 +276,15 @@ pub(crate) fn frames_of(f: &frame::Video) -> Option<BufRef> {
     }
 }
 
-/// A VA-API frames context (NV12) on the first AMD or Intel render node,
-/// for the upload of CPU frames.
-pub(crate) fn vaapi_upload_frames(width: u32, height: u32) -> Result<BufRef, ImportError> {
-    // The encoder does not know the profile vendor here.
-    let node = vaapi_render_node(&[PCI_AMD, PCI_INTEL], None)
-        .ok_or_else(|| ImportError::new("no AMD or Intel render node"))?;
+/// A VA-API frames context (NV12) on the render node of `vendor`, for the
+/// upload of CPU frames.
+pub(crate) fn vaapi_upload_frames(
+    vendor: Vendor,
+    width: u32,
+    height: u32,
+) -> Result<BufRef, ImportError> {
+    let node = vaapi_render_node(vaapi_vendor_ids(vendor), None)
+        .ok_or_else(|| ImportError::new(format!("no {vendor:?} render node")))?;
     let device = hw_device(
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
         Some(&node.to_string_lossy()),

@@ -51,12 +51,36 @@ fn limit(x: f32) -> f32 {
     }
 }
 
+/// A contiguous run of interleaved stereo samples on a `Line`.
+struct Segment {
+    start: i64,
+    samples: Vec<f32>,
+    /// Number of frames already consumed from the front of `samples`.
+    pos: usize,
+}
+
+impl Segment {
+    fn remaining(&self) -> usize {
+        self.samples.len() / AUDIO_CHANNELS - self.pos
+    }
+
+    fn slice(&self, frames: usize) -> &[f32] {
+        let start = self.pos * AUDIO_CHANNELS;
+        &self.samples[start..start + frames * AUDIO_CHANNELS]
+    }
+
+    fn advance(&mut self, frames: usize) {
+        self.pos += frames;
+        self.start = self.start.saturating_add(frames as i64);
+    }
+}
+
 /// The samples of one track on the output timeline. Frame 0 is the output
 /// start.
 struct Line {
     gain: f32,
-    /// Interleaved stereo samples that wait for the mix.
-    queue: VecDeque<f32>,
+    /// Queued sample runs in timeline order. Gaps between runs are silent.
+    segments: VecDeque<Segment>,
     /// The frame after the last queued frame. `None` until the first data.
     end: Option<i64>,
     /// No more data comes.
@@ -67,7 +91,7 @@ impl Line {
     fn new(gain: f32) -> Self {
         Self {
             gain,
-            queue: VecDeque::new(),
+            segments: VecDeque::new(),
             end: None,
             done: false,
         }
@@ -75,34 +99,33 @@ impl Line {
 
     /// The first queued frame.
     fn front(&self) -> Option<i64> {
-        self.end
-            .map(|e| e - (self.queue.len() / AUDIO_CHANNELS) as i64)
+        self.segments.front().map(|s| s.start).or(self.end)
     }
 
     /// Put interleaved samples `s` that start at frame `at` on the line.
-    /// A gap after the end becomes silence. Samples before the end, or
-    /// before frame 0, are dropped.
+    /// A gap after the end stays silent until read. Samples before the end,
+    /// or before frame 0, are dropped.
     fn place(&mut self, at: i64, s: &[f32]) {
         let mut at = at;
-        if let Some(end) = self.end {
-            if (at - end).abs() <= JITTER {
-                at = end;
-            }
-            if at > end {
-                let gap = (at - end) as usize * AUDIO_CHANNELS;
-                self.queue.extend(std::iter::repeat_n(0.0, gap));
-                self.end = Some(at);
-            }
+        if let Some(end) = self.end
+            && at.abs_diff(end) <= JITTER as u64
+        {
+            at = end;
         }
         let floor = self.end.unwrap_or(0);
         let frames = (s.len() / AUDIO_CHANNELS) as i64;
-        let cut = (floor - at).clamp(0, frames);
+        let cut = floor.saturating_sub(at).clamp(0, frames);
         if cut == frames {
             return;
         }
-        self.queue
-            .extend(&s[cut as usize * AUDIO_CHANNELS..frames as usize * AUDIO_CHANNELS]);
-        self.end = Some(at + frames);
+        let start = at.saturating_add(cut);
+        let tail = &s[cut as usize * AUDIO_CHANNELS..frames as usize * AUDIO_CHANNELS];
+        self.segments.push_back(Segment {
+            start,
+            samples: tail.to_vec(),
+            pos: 0,
+        });
+        self.end = Some(at.saturating_add(frames));
     }
 
     /// Put samples right after the end (or at frame 0).
@@ -114,17 +137,40 @@ impl Line {
     /// remove them. Frames without data are silence. The line counts as
     /// filled up to the block end, so later data for that time is dropped.
     fn take(&mut self, n: i64, out: &mut [f32]) {
-        let stop = n + AUDIO_FRAME as i64;
-        if let Some(front) = self.front() {
-            let skip = (front - n).clamp(0, AUDIO_FRAME as i64) as usize * AUDIO_CHANNELS;
-            let len =
-                ((stop - front.max(n)).max(0) as usize * AUDIO_CHANNELS).min(self.queue.len());
-            for (m, s) in out[skip..].iter_mut().zip(self.queue.iter().take(len)) {
+        let stop = n.saturating_add(AUDIO_FRAME as i64);
+        while let Some(seg) = self.segments.front_mut() {
+            if seg.start < n {
+                let drop = n.saturating_sub(seg.start).min(seg.remaining() as i64) as usize;
+                seg.advance(drop);
+                if seg.remaining() == 0 {
+                    self.segments.pop_front();
+                    continue;
+                }
+            }
+            if seg.start >= stop {
+                break;
+            }
+            let skip = (seg.start - n) as usize * AUDIO_CHANNELS;
+            let take = ((stop - seg.start) as usize).min(seg.remaining());
+            for (m, s) in out[skip..].iter_mut().zip(seg.slice(take)) {
                 *m += s * self.gain;
             }
-            self.queue.drain(..len);
+            seg.advance(take);
+            if seg.remaining() == 0 {
+                self.segments.pop_front();
+            } else {
+                break;
+            }
         }
         self.end = Some(self.end.map_or(stop, |e| e.max(stop)));
+    }
+
+    #[cfg(test)]
+    fn queued_samples(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|s| s.remaining() * AUDIO_CHANNELS)
+            .sum()
     }
 }
 
@@ -336,16 +382,29 @@ impl Track {
                 AUDIO_RATE as u32,
             )?);
         }
-        let mut conv = out_frame(f.samples() * 2 + 1024);
-        if let Some(rs) = self.rs.as_mut() {
-            rs.run(f, &mut conv)?;
-        }
+        let rs = self.rs.as_mut().expect("resampler is initialized");
+        let delay = rs.delay().map_or(0, |d| d.output);
+        let mut conv = out_frame(resample_out_cap(f.samples(), f.rate(), delay));
+        rs.run(f, &mut conv)?;
         match at {
             Some(at) => line.place(at, samples(&conv)),
             None => line.append(samples(&conv)),
         }
         Ok(())
     }
+}
+
+/// Output frame capacity for resampling `in_samples` at `in_rate` with
+/// `delay_out` buffered output samples in the resampler.
+fn resample_out_cap(in_samples: usize, in_rate: u32, delay_out: i64) -> usize {
+    let rate = u64::from(in_rate.max(1));
+    let delay = u64::try_from(delay_out).unwrap_or(0);
+    let need = (in_samples as u64)
+        .saturating_mul(AUDIO_RATE as u64)
+        .div_ceil(rate)
+        .saturating_add(delay)
+        .saturating_add(64);
+    usize::try_from(need).unwrap_or(usize::MAX)
 }
 
 /// The interleaved samples of a resampler output frame.
@@ -483,7 +542,7 @@ mod tests {
             t.seen(k * F);
             popped += drain(&mut t).len() as i64;
             // The queue of the track that goes on stays near `LAG`.
-            assert!(t.lines[0].queue.len() as i64 <= (LAG + 2 * F) * AUDIO_CHANNELS as i64);
+            assert!(t.lines[0].queued_samples() as i64 <= (LAG + 2 * F) * AUDIO_CHANNELS as i64);
         }
         // All blocks but the last `LAG` of time are out before the end.
         let total = seconds * AUDIO_RATE as i64 / F;
@@ -511,7 +570,67 @@ mod tests {
         l.place(0, &tone(10 * F, 1.0));
         let mut out = vec![0.0; BLOCK];
         l.take(0, &mut out);
-        assert_eq!(l.queue.len(), 9 * BLOCK);
+        assert_eq!(l.queued_samples(), 9 * BLOCK);
         assert_eq!(l.front(), Some(F));
+    }
+
+    #[test]
+    fn line_handles_large_gaps_and_extreme_timestamps() {
+        let mut l = Line::new(1.0);
+        l.place(0, &tone(F, 0.5));
+        // Ten-hour gap stays lazy with no silence allocation.
+        let ten_hours = 10 * 3600 * AUDIO_RATE as i64;
+        l.place(ten_hours, &tone(F, 0.25));
+        assert_eq!(l.queued_samples(), 2 * BLOCK);
+
+        let mut out = vec![0.0; BLOCK];
+        l.take(0, &mut out);
+        assert_eq!(out[0], 0.5);
+
+        out.fill(0.0);
+        l.take(F, &mut out);
+        assert_eq!(out[0], 0.0);
+
+        out.fill(0.0);
+        l.take(ten_hours, &mut out);
+        assert_eq!(out[0], 0.25);
+
+        // Extreme timestamps do not overflow.
+        let mut extreme = Line::new(1.0);
+        extreme.place(i64::MIN, &tone(F, 0.5));
+        extreme.place(i64::MAX, &tone(F, 0.5));
+    }
+
+    #[test]
+    fn resample_out_cap_covers_low_sample_rates() {
+        // 8 kHz -> 48 kHz is 6x; 1024 input samples need at least 6144 output samples.
+        assert!(resample_out_cap(1024, 8_000, 0) >= 6144 + 64);
+        assert!(resample_out_cap(1024, 16_000, 500) >= 3072 + 500 + 64);
+
+        // Run a real 8 kHz -> 48 kHz resample pass and check no FIFO buildup.
+        crate::init().unwrap();
+        let mut rs = resampling::Context::get(
+            Sample::F32(SampleType::Packed),
+            ChannelLayout::STEREO,
+            8_000,
+            Sample::F32(SampleType::Packed),
+            ChannelLayout::STEREO,
+            AUDIO_RATE as u32,
+        )
+        .unwrap();
+        let mut src =
+            frame::Audio::new(Sample::F32(SampleType::Packed), 1024, ChannelLayout::STEREO);
+        src.set_rate(8_000);
+        src.plane_mut::<f32>(0).fill(0.25);
+        for _ in 0..5 {
+            let delay = rs.delay().map_or(0, |d| d.output);
+            let mut conv = out_frame(resample_out_cap(src.samples(), src.rate(), delay));
+            rs.run(&src, &mut conv).unwrap();
+            assert!(
+                conv.samples() >= 6000,
+                "got only {} samples",
+                conv.samples()
+            );
+        }
     }
 }

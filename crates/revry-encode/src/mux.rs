@@ -226,6 +226,7 @@ pub(crate) struct DtsFill {
     delay: i64,
     /// Frame duration in stream time-base units, from the average frame rate.
     frame: i64,
+    prev: Option<i64>,
     next: Option<i64>,
 }
 
@@ -242,6 +243,7 @@ impl DtsFill {
         Self {
             delay: i64::from(delay),
             frame,
+            prev: None,
             next: None,
         }
     }
@@ -255,17 +257,29 @@ impl DtsFill {
             pkt.set_duration(self.frame);
             self.frame
         };
-        let next = *self
-            .next
-            .get_or_insert_with(|| pkt.pts().unwrap_or(0) - self.delay * dur);
         let dts = match pkt.dts() {
             Some(d) => d,
             None => {
-                pkt.set_dts(Some(next));
-                next
+                let mut d = if dur > 0 {
+                    self.next
+                        .unwrap_or_else(|| pkt.pts().unwrap_or(0) - self.delay * dur)
+                } else if let Some(p) = pkt.pts() {
+                    p
+                } else {
+                    self.prev.map_or(0, |p| p + 1)
+                };
+                if let Some(prev) = self.prev {
+                    d = d.max(prev + 1);
+                }
+                if let Some(p) = pkt.pts() {
+                    d = d.min(p);
+                }
+                pkt.set_dts(Some(d));
+                d
             }
         };
-        self.next = Some(dts.max(next) + dur);
+        self.prev = Some(dts);
+        self.next = Some(dts + dur);
     }
 }
 
@@ -604,5 +618,50 @@ mod tests {
             s.pick(0, false, Some(1080 * MS), Some(1080 * MS)),
             Pick::Write
         );
+    }
+
+    #[test]
+    fn dts_fill_zero_duration_stays_monotonic() {
+        let mut fill = DtsFill {
+            delay: 0,
+            frame: 0,
+            prev: None,
+            next: None,
+        };
+        let mut p0 = ff::Packet::empty();
+        p0.set_pts(Some(0));
+        fill.apply(&mut p0);
+        assert_eq!(p0.dts(), Some(0));
+
+        let mut p1 = ff::Packet::empty();
+        p1.set_pts(Some(20));
+        fill.apply(&mut p1);
+        assert_eq!(p1.dts(), Some(20));
+
+        let mut p2 = ff::Packet::empty();
+        fill.apply(&mut p2);
+        assert_eq!(p2.dts(), Some(21));
+    }
+
+    #[test]
+    fn dts_fill_does_not_ratchet_or_exceed_pts() {
+        let mut fill = DtsFill {
+            delay: 0,
+            frame: 17,
+            prev: None,
+            next: None,
+        };
+        for ts in [0, 16, 33, 50] {
+            let mut p = ff::Packet::empty();
+            p.set_pts(Some(ts));
+            p.set_dts(Some(ts));
+            fill.apply(&mut p);
+            assert_eq!(p.dts(), Some(ts));
+        }
+        // Synthesized DTS clamps to pts (66) instead of emitting 67 > 66.
+        let mut p = ff::Packet::empty();
+        p.set_pts(Some(66));
+        fill.apply(&mut p);
+        assert_eq!(p.dts(), Some(66));
     }
 }

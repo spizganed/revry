@@ -152,8 +152,11 @@ impl Graph {
     /// Removes the frames that wait at the sink.
     fn discard(&self) {
         let mut f = frame::Video::empty();
-        // SAFETY: `sink` is a valid buffersink and `f` an empty frame.
-        while unsafe { ffi::av_buffersink_get_frame(self.sink, f.as_mut_ptr()) } >= 0 {}
+        // SAFETY: `sink` is a valid buffersink and `f` is a valid AVFrame
+        // that is unreffed after each receive before reuse.
+        while unsafe { ffi::av_buffersink_get_frame(self.sink, f.as_mut_ptr()) } >= 0 {
+            unsafe { ffi::av_frame_unref(f.as_mut_ptr()) };
+        }
     }
 }
 
