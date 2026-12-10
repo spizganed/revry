@@ -35,6 +35,10 @@ use crate::tokens::{
 };
 use crate::update::{self, Release, UpdateMode, UpdateState};
 
+/// Set by the old app after an AppImage update: the new app starts the
+/// daemon of its own AppImage.
+const START_DAEMON_ENV: &str = "REVRY_START_DAEMON";
+
 /// What fills the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -272,6 +276,13 @@ impl RevryApp {
             opts,
         };
         app.rescan(cx);
+        // An AppImage update stops the old daemon and asks the new app
+        // to start its own one (see `restart`).
+        if std::env::var_os(START_DAEMON_ENV).is_some() {
+            // SAFETY: the UI starts no thread that reads the environment yet.
+            unsafe { std::env::remove_var(START_DAEMON_ENV) };
+            app.run_footer_action(FooterAction::StartDaemon, cx);
+        }
         if app.prefs.updates != UpdateMode::Off
             && update::due(app.prefs.last_update_check, update::unix_now())
         {
@@ -540,14 +551,36 @@ impl RevryApp {
         };
         let socket = self.opts.socket.clone();
         let daemon_up = matches!(self.daemon, DaemonState::Running(_));
+        let appimage = matches!(self.opts.install, update::InstallKind::AppImage(_));
         self.update_task = Some(cx.spawn(async move |this, cx| {
             let started = cx
                 .background_executor()
                 .spawn(async move {
-                    std::process::Command::new(&program)
+                    let mut new_app = std::process::Command::new(&program);
+                    if daemon_up && appimage {
+                        // The daemon runs from the mount of the old AppImage, so a
+                        // Restart runs the old version again. Stop it; the new
+                        // app starts the daemon of the new AppImage.
+                        if let Err(e) = daemon::request(&socket, &Request::Shutdown) {
+                            log::warn!("daemon shutdown: {e}");
+                        }
+                        // The reply comes before the daemon exits. Wait until the
+                        // socket stops answering, so the new daemon can bind it.
+                        let until = Instant::now() + DAEMON_START_TIMEOUT;
+                        while Instant::now() < until
+                            && daemon::request(&socket, &Request::Status).is_ok()
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        new_app.env(START_DAEMON_ENV, "1");
+                    }
+                    new_app
                         .spawn()
                         .map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
-                    if daemon_up && let Err(e) = daemon::request(&socket, &Request::Restart) {
+                    if daemon_up
+                        && !appimage
+                        && let Err(e) = daemon::request(&socket, &Request::Restart)
+                    {
                         log::warn!("daemon restart: {e}");
                     }
                     Ok::<(), String>(())
