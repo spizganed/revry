@@ -19,5 +19,6 @@ pub mod setup;
 pub mod thumbs;
 pub mod tokens;
 pub mod ui;
+pub mod update;
 
 pub use ui::{AppOptions, RevryApp, run};

@@ -55,10 +55,13 @@ jobs:
           tar -C "dist/$d" -czf "dist/$d.tar.gz" .
       - name: Checksums
         run: |
+          # The in-app updater looks up these exact names.
+          ver="${GITHUB_REF_NAME#v}"
           mkdir -p out
-          cp dist/*.tar.gz target/packager/*.AppImage target/packager/*.deb \
-             target/generate-rpm/*.rpm out/
-          cd out && sha256sum * > SHA256SUMS
+          cp dist/*.tar.gz target/packager/*.deb target/generate-rpm/*.rpm out/
+          cp target/packager/*.AppImage "out/Revry-$ver-x86_64.AppImage"
+          (cd out && sha256sum -- * > ../SHA256SUMS)
+          mv SHA256SUMS out/
       - uses: softprops/action-gh-release@v2
         with:
           files: out/*

@@ -16,15 +16,17 @@ pub enum Step {
     Gpu,
     Keys,
     Cloud,
+    Updates,
 }
 
 impl Step {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Capture,
         Self::Audio,
         Self::Gpu,
         Self::Keys,
         Self::Cloud,
+        Self::Updates,
     ];
 
     pub fn title(self) -> &'static str {
@@ -34,6 +36,7 @@ impl Step {
             Self::Gpu => "GPU and clip folder",
             Self::Keys => "Save key and sound",
             Self::Cloud => "Cloud and NAS",
+            Self::Updates => "Updates",
         }
     }
 
@@ -106,16 +109,18 @@ pub enum Category {
     Saving,
     Cloud,
     Appearance,
+    About,
 }
 
 impl Category {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Recording,
         Self::Capture,
         Self::Audio,
         Self::Saving,
         Self::Cloud,
         Self::Appearance,
+        Self::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -126,14 +131,15 @@ impl Category {
             Self::Saving => "Saving and keys",
             Self::Cloud => "Cloud and NAS",
             Self::Appearance => "Appearance",
+            Self::About => "About",
         }
     }
 
     /// True when the category writes `config.toml` (and so has the
-    /// Recommended reset). Cloud lives in `rclone.conf` and Appearance in
-    /// `ui.toml`.
+    /// Recommended reset). Cloud lives in `rclone.conf`, Appearance in
+    /// `ui.toml` and About has no values to reset.
     pub fn in_config(self) -> bool {
-        !matches!(self, Self::Cloud | Self::Appearance)
+        !matches!(self, Self::Cloud | Self::Appearance | Self::About)
     }
 }
 
@@ -155,7 +161,7 @@ pub fn reset_recommended(category: Category, config: &mut Config) {
             config.notify = d.notify;
             config.hotkey = HotkeyConfig::default();
         }
-        Category::Cloud | Category::Appearance => {}
+        Category::Cloud | Category::Appearance | Category::About => {}
     }
 }
 
@@ -525,9 +531,10 @@ mod tests {
     fn steps_walk_in_order() {
         assert_eq!(Step::Capture.prev(), None);
         assert_eq!(Step::Capture.next(), Some(Step::Audio));
-        assert_eq!(Step::Cloud.next(), None);
-        assert!(Step::Cloud.is_last());
-        assert_eq!(Step::Cloud.prev(), Some(Step::Keys));
+        assert_eq!(Step::Cloud.next(), Some(Step::Updates));
+        assert_eq!(Step::Updates.next(), None);
+        assert!(Step::Updates.is_last());
+        assert_eq!(Step::Updates.prev(), Some(Step::Cloud));
         let walked: Vec<Step> = std::iter::successors(Some(Step::Capture), |s| s.next()).collect();
         assert_eq!(walked, Step::ALL);
     }

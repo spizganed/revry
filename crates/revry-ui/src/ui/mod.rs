@@ -25,6 +25,7 @@ pub use stage::{DeckTab, PlayStats, Stage, StageEvent, UploadRemotes};
 
 use crate::prefs::{self, Prefs};
 use crate::tokens::{self, Look};
+use crate::update::{self, InstallKind};
 
 gpui_kit::actions!(
     revry,
@@ -116,6 +117,10 @@ pub struct AppOptions {
     pub background: bool,
     pub open: Option<PathBuf>,
     pub bench: Option<Duration>,
+    /// How this copy was installed. It decides if the app updates itself.
+    pub install: InstallKind,
+    /// The release API root. `None` makes no request (tests).
+    pub update_api: Option<String>,
 }
 
 impl AppOptions {
@@ -143,6 +148,8 @@ impl AppOptions {
             background: true,
             open: None,
             bench: None,
+            install: InstallKind::detect_here(),
+            update_api: Some(update::API.to_string()),
         }
     }
 }

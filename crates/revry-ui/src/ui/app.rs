@@ -23,7 +23,7 @@ use revry_core::ipc::{DaemonInfo, Request, Response};
 use super::setup::{Mode, Setup, SetupEvent, SetupOptions};
 use super::stage::reveal;
 use super::stage::{EmptyHint, Stage, StageClip, StageEvent};
-use super::widgets::{Segment, dot, error_line, message, segmented};
+use super::widgets::{Segment, dot, error_line, message, note, segmented};
 use super::*;
 use crate::daemon::{self, DaemonState, FooterAction, Tone};
 use crate::library::{self, Clip, ScanError, SortKey, detail_line};
@@ -33,6 +33,7 @@ use crate::thumbs::{self, ClipMeta};
 use crate::tokens::{
     DAEMON_START_TIMEOUT, Look, Motion, STATUS_POLL, ThemeName, TypePreset, size, space, text,
 };
+use crate::update::{self, Release, UpdateMode, UpdateState};
 
 /// What fills the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,11 @@ pub struct RevryApp {
     setup: Option<Entity<Setup>>,
     /// What the daemon reported on `Info`, once it runs.
     info: Option<DaemonInfo>,
+    /// The newest release and what the app does with it.
+    update: UpdateState,
+    /// The update banner shows the release notes.
+    update_open: bool,
+    update_task: Option<Task<()>>,
     _setup_events: Option<gpui_kit::Subscription>,
     _tasks: Vec<Task<()>>,
     _stage_events: gpui_kit::Subscription,
@@ -234,6 +240,9 @@ impl RevryApp {
             screen: Screen::Main,
             setup: None,
             info: None,
+            update: UpdateState::Idle,
+            update_open: false,
+            update_task: None,
             _setup_events: None,
             _tasks: tasks,
             _stage_events: stage_events,
@@ -242,6 +251,11 @@ impl RevryApp {
             opts,
         };
         app.rescan(cx);
+        if app.prefs.updates != UpdateMode::Off
+            && update::due(app.prefs.last_update_check, update::unix_now())
+        {
+            app.check_update(false, cx);
+        }
         if app.opts.first_launch {
             app.open_wizard(window, cx);
         }
@@ -294,6 +308,14 @@ impl RevryApp {
         self.setup.as_ref()
     }
 
+    pub fn prefs(&self) -> &Prefs {
+        &self.prefs
+    }
+
+    pub fn update_state(&self) -> &UpdateState {
+        &self.update
+    }
+
     pub fn config(&self) -> &Config {
         &self.opts.config
     }
@@ -305,6 +327,9 @@ impl RevryApp {
             daemon_program: self.opts.daemon_program.clone(),
             session: self.opts.session,
             background: self.opts.background,
+            install: self.opts.install.clone(),
+            updates: self.prefs.updates,
+            update: self.update.clone(),
         }
     }
 
@@ -387,7 +412,130 @@ impl RevryApp {
             SetupEvent::Close => self.close_setup(window, cx),
             SetupEvent::Look(theme, preset) => self.set_look(theme, preset, window, cx),
             SetupEvent::RunWizard => self.open_wizard(window, cx),
+            SetupEvent::Updates(mode) => {
+                self.prefs.updates = mode;
+                self.save_prefs();
+            }
+            SetupEvent::CheckUpdate => self.check_update(true, cx),
+            SetupEvent::InstallUpdate => self.install_update(None, cx),
+            SetupEvent::Restart => self.restart(cx),
         }
+    }
+
+    fn set_update(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update = state.clone();
+        if let Some(setup) = &self.setup {
+            setup.update(cx, |s, cx| s.set_update(state, cx));
+        }
+        cx.notify();
+    }
+
+    /// Ask GitHub for a newer release. An automatic check (`manual` false)
+    /// stays silent when it fails. Both count for the 24 h limit.
+    fn check_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.opts.update_api.clone() else {
+            return;
+        };
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Ready(_)
+        ) {
+            return;
+        }
+        if manual {
+            self.set_update(UpdateState::Checking, cx);
+        }
+        self.prefs.last_update_check = update::unix_now();
+        self.save_prefs();
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { update::check(&api, update::VERSION) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.on_checked(found, manual, cx));
+        }));
+    }
+
+    fn on_checked(
+        &mut self,
+        found: Result<Option<Release>, String>,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match found {
+            Ok(Some(release)) => {
+                if self.prefs.updates == UpdateMode::Auto && self.opts.install.can_self_update() {
+                    self.install_update(Some(release), cx);
+                } else {
+                    self.set_update(UpdateState::Available(release), cx);
+                }
+            }
+            Ok(None) => self.set_update(UpdateState::UpToDate, cx),
+            Err(e) => {
+                log::warn!("update check: {e}");
+                let state = if manual {
+                    UpdateState::Failed(e)
+                } else {
+                    UpdateState::Idle
+                };
+                self.set_update(state, cx);
+            }
+        }
+    }
+
+    /// Download and install `release`, or the one that the check found.
+    fn install_update(&mut self, release: Option<Release>, cx: &mut Context<Self>) {
+        let release = release.or_else(|| match &self.update {
+            UpdateState::Available(r) => Some(r.clone()),
+            _ => None,
+        });
+        let Some(release) = release else {
+            return;
+        };
+        let kind = self.opts.install.clone();
+        self.set_update(UpdateState::Installing(release.clone()), cx);
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let version = release.version.clone();
+            let done = cx
+                .background_executor()
+                .spawn(async move { update::install(&kind, &release) })
+                .await;
+            let _ = this.update(cx, |this, cx| match done {
+                Ok(()) => this.set_update(UpdateState::Ready(version), cx),
+                Err(e) => {
+                    log::warn!("update install: {e}");
+                    this.set_update(UpdateState::Failed(e), cx)
+                }
+            });
+        }));
+    }
+
+    /// Start the new UI, ask a running daemon to restart (it then runs the
+    /// new binary) and close this window.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        let Some(program) = self.opts.install.restart_program() else {
+            return;
+        };
+        let socket = self.opts.socket.clone();
+        let daemon_up = matches!(self.daemon, DaemonState::Running(_));
+        self.update_task = Some(cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_executor()
+                .spawn(async move {
+                    std::process::Command::new(&program)
+                        .spawn()
+                        .map_err(|e| format!("Cannot start {}: {e}", program.display()))?;
+                    if daemon_up && let Err(e) = daemon::request(&socket, &Request::Restart) {
+                        log::warn!("daemon restart: {e}");
+                    }
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match started {
+                Ok(()) => cx.quit(),
+                Err(e) => this.set_update(UpdateState::Failed(e), cx),
+            });
+        }));
     }
 
     /// Use a config that Settings or the wizard wrote. The daemon reads
@@ -1194,6 +1342,98 @@ impl RevryApp {
             .into_any_element()
     }
 
+    /// A quiet note above the status footer when a release is out.
+    fn render_update(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let can = self.opts.install.can_self_update();
+        let column = v_flex()
+            .id("update-banner")
+            .flex_shrink_0()
+            .gap(space::XS)
+            .px(space::MD)
+            .py(space::SM)
+            .border_t_1()
+            .border_color(look.c(|p| p.border))
+            .test_support();
+        let line = |text: String| {
+            div()
+                .id("update-text")
+                .text_size(text::BODY)
+                .text_color(look.c(|p| p.text))
+                .child(text)
+                .test_support()
+        };
+        let column = match &self.update {
+            UpdateState::Available(release) => {
+                let toggle = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                    Button::new(id)
+                        .small()
+                        .ghost()
+                        .label(label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_open = !this.update_open;
+                            cx.notify();
+                        }))
+                };
+                let mut buttons =
+                    h_flex()
+                        .gap(space::SM)
+                        .child(toggle("update-notes-toggle", "What's new", cx));
+                buttons = if can {
+                    buttons.child(
+                        Button::new("update-install")
+                            .small()
+                            .outline()
+                            .label("Install")
+                            .tooltip("Download, verify and install this version")
+                            .on_click(cx.listener(|this, _, _, cx| this.install_update(None, cx))),
+                    )
+                } else {
+                    buttons.child(toggle("update-how", "How to update", cx))
+                };
+                column
+                    .child(line(format!("Revry {} is available.", release.version)))
+                    .when(self.update_open, |el| {
+                        el.child(
+                            div()
+                                .id("update-notes")
+                                .max_h(size::UPDATE_NOTES_H)
+                                .overflow_y_scroll()
+                                .child(note(update::plain_notes(&release.notes, 600), look))
+                                .test_support(),
+                        )
+                        .children(
+                            self.opts
+                                .install
+                                .how_to_update()
+                                .map(|how| note(how, look).id("update-how-text").test_support()),
+                        )
+                    })
+                    .child(buttons)
+            }
+            UpdateState::Installing(release) => column.child(
+                h_flex()
+                    .gap(space::SM)
+                    .child(Spinner::new().xsmall().color(look.c(|p| p.text_muted)))
+                    .child(line(format!("Installing Revry {}...", release.version))),
+            ),
+            UpdateState::Ready(version) => column
+                .child(line(format!(
+                    "Revry {version} is ready. Restart to use it."
+                )))
+                .child(
+                    Button::new("update-restart")
+                        .small()
+                        .outline()
+                        .label("Restart")
+                        .tooltip("Close Revry and open the new version")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                ),
+            UpdateState::Failed(e) => column.child(error_line("update-error", e.clone(), look)),
+            _ => return None,
+        };
+        Some(column.into_any_element())
+    }
+
     fn render_sidebar(
         &self,
         look: &Look,
@@ -1248,6 +1488,7 @@ impl RevryApp {
                 .h_full()
                 .child(self.render_header(look, cx))
                 .child(self.render_library(look, cx))
+                .children(self.render_update(look, cx))
                 .child(self.render_footer(look, false, cx))
                 .test_support()
                 .into_any_element()

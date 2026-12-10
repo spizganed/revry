@@ -38,6 +38,7 @@ use crate::setup::{
     self, Category, GpuReport, Mods, Session, Step, generation_label, vendor_label,
 };
 use crate::tokens::{Look, PROGRESS_DELAY, SNACK_HIDE, ThemeName, TypePreset, size, space, text};
+use crate::update::{InstallKind, UpdateMode, UpdateState};
 
 /// How often the list of apps that play sound refreshes.
 const APPS_POLL: Duration = Duration::from_secs(2);
@@ -60,6 +61,14 @@ pub enum SetupEvent {
     Look(Option<ThemeName>, Option<TypePreset>),
     /// Open the wizard again (from Settings).
     RunWizard,
+    /// The user chose what the app does about updates. `ui.toml` keeps it.
+    Updates(UpdateMode),
+    /// Check for a new release now.
+    CheckUpdate,
+    /// Download and install the release that was found.
+    InstallUpdate,
+    /// Start the new version.
+    Restart,
 }
 
 /// Inputs of the setup pages. Tests build it.
@@ -72,6 +81,11 @@ pub struct SetupOptions {
     pub session: Session,
     /// Probe the GPU and poll PipeWire. Off in tests.
     pub background: bool,
+    pub install: InstallKind,
+    /// The update mode and state when the page opens. The app pushes
+    /// changes after that.
+    pub updates: UpdateMode,
+    pub update: UpdateState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,6 +226,8 @@ pub struct Setup {
     saved: Config,
     draft: Config,
     look: (ThemeName, TypePreset),
+    updates: UpdateMode,
+    update: UpdateState,
     gpu: Gpu,
     info: Option<DaemonInfo>,
     daemon_running: bool,
@@ -317,6 +333,8 @@ impl Setup {
             saved: config.clone(),
             draft: config,
             look,
+            updates: opts.updates,
+            update: opts.update.clone(),
             gpu,
             info,
             daemon_running,
@@ -459,6 +477,16 @@ impl Setup {
 
     pub fn set_look(&mut self, look: (ThemeName, TypePreset), cx: &mut Context<Self>) {
         self.look = look;
+        cx.notify();
+    }
+
+    pub fn set_updates(&mut self, mode: UpdateMode, cx: &mut Context<Self>) {
+        self.updates = mode;
+        cx.notify();
+    }
+
+    pub fn set_update(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update = state;
         cx.notify();
     }
 
@@ -1451,6 +1479,88 @@ impl Setup {
             look,
         );
         vec![key_row.into_any_element(), sound_row.into_any_element()]
+    }
+
+    /// The three choices of the update mode. The wizard and About share
+    /// them. Auto is off when this install cannot replace itself.
+    pub(super) fn update_mode_rows(&self, look: &Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let can = self.opts.install.can_self_update();
+        let blocked = self.opts.install.how_to_update();
+        let details = [
+            "Download and install new releases. A restart uses them.",
+            "Check once a day and show a note when a release is out.",
+            "Make no request to GitHub. You can still use Check now.",
+        ];
+        let choices = v_flex()
+            .id("update-mode")
+            .gap(space::XS)
+            .children(
+                UpdateMode::ALL
+                    .into_iter()
+                    .zip(details)
+                    .map(|(mode, detail)| {
+                        let selected = self.updates == mode;
+                        let off = mode == UpdateMode::Auto && !can;
+                        let tip = if off {
+                            format!(
+                                "This install cannot update itself. {}",
+                                blocked.unwrap_or("")
+                            )
+                        } else {
+                            detail.to_string()
+                        };
+                        let detail = if off { tip.clone() } else { detail.to_string() };
+                        Button::new(("update-mode", mode as usize))
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .h_auto()
+                            .py(space::XS)
+                            .selected(selected)
+                            .disabled(off)
+                            .when(selected, |b| b.bg(look.c(|p| p.selected)))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap(space::SM)
+                                    .child(div().size(size::ICON).flex_shrink_0().when(
+                                        selected,
+                                        |el| {
+                                            el.child(
+                                                gpui_kit::component::Icon::new(IconName::Check)
+                                                    .small()
+                                                    .text_color(look.c(|p| p.text)),
+                                            )
+                                        },
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .items_start()
+                                            .child(
+                                                div()
+                                                    .text_size(text::BODY)
+                                                    .text_color(look.c(|p| p.text))
+                                                    .child(mode.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(text::DETAIL)
+                                                    .text_color(look.c(|p| p.text_muted))
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.updates = mode;
+                                cx.emit(SetupEvent::Updates(mode));
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .test_support();
+        vec![field_row("Updates", None, choices.w_full(), look).into_any_element()]
     }
 
     pub(super) fn container_row(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {

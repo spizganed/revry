@@ -227,6 +227,8 @@ pub mod size {
     pub const HAIRLINE: Pixels = px(1.);
     /// Expanded sidebar.
     pub const SIDEBAR: Rems = rems(20.);
+    /// The release notes in the update banner scroll past this height.
+    pub const UPDATE_NOTES_H: Rems = rems(8.);
     /// Collapsed sidebar rail.
     pub const RAIL: Rems = rems(3.5);
     /// Smallest pointer target (32 px).
@@ -240,6 +242,8 @@ pub mod size {
     pub const BAR: Rems = rems(3.0);
     /// Brand mark in the header.
     pub const BRAND: Rems = rems(1.5);
+    /// App icon on the About page.
+    pub const ABOUT_ICON: Rems = rems(4.);
     /// Status dot.
     pub const DOT: Rems = rems(0.5);
     /// Scrub bar track and playhead.

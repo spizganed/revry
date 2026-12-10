@@ -6,6 +6,7 @@ use gpui_kit::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -21,6 +22,21 @@ use crate::setup::{self, BUFFER_CHOICES, Category, FPS_CHOICES, Quality};
 use crate::tokens::{Look, ThemeName, TypePreset, size, space, text};
 use crate::ui::stage::reveal;
 use crate::ui::widgets::{Segment, error_line, field_row, note, recommended_button, segmented};
+use crate::update::{self, UpdateState};
+
+/// The links of the About page: label and address.
+pub const LINKS: [(&str, &str); 4] = [
+    ("GitHub", "https://github.com/spizganed/revry"),
+    ("Releases", "https://github.com/spizganed/revry/releases"),
+    (
+        "Report a bug",
+        "https://github.com/spizganed/revry/issues/new/choose",
+    ),
+    ("Support on Ko-fi", "https://ko-fi.com/spizganed"),
+];
+
+/// How many characters of the release notes the pages show.
+pub(super) const NOTES_MAX: usize = 600;
 
 /// Generations with an AV1 encoder.
 const AV1_GENERATIONS: [&str; 3] = ["ada", "rdna3", "rdna4"];
@@ -44,6 +60,7 @@ impl Setup {
             Category::Saving => "Where clips go, their format, and how you save one.",
             Category::Cloud => "Upload clips to your own cloud drive or home NAS.",
             Category::Appearance => "Theme and type. They change at once and stay on this PC.",
+            Category::About => "The version, the links and the updates.",
         }
     }
 
@@ -539,6 +556,187 @@ impl Setup {
         ]
     }
 
+    fn about_rows(&self, look: &Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let icon = gpui_kit::img(std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            include_bytes!("../../../../../assets/icons/hicolor/128x128.png").to_vec(),
+        )))
+        .flex_shrink_0()
+        .size(size::ABOUT_ICON);
+        let identity = h_flex()
+            .id("about-identity")
+            .w_full()
+            .gap(space::LG)
+            .py(space::SM)
+            .child(icon)
+            .child(
+                v_flex()
+                    .gap(space::XXS)
+                    .child(
+                        div()
+                            .text_size(text::TITLE)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(look.c(|p| p.text))
+                            .child("Revry"),
+                    )
+                    .child(
+                        div()
+                            .id("about-version")
+                            .font_family(look.mono_font())
+                            .text_size(text::BODY)
+                            .text_color(look.c(|p| p.text))
+                            .child(format!("Version {}", update::VERSION))
+                            .test_support(),
+                    )
+                    .child(note(
+                        "Instant replay clips with hardware encoding on Linux.",
+                        look,
+                    ))
+                    .child(note("MIT license", look)),
+            );
+        let links = h_flex()
+            .id("about-links")
+            .flex_wrap()
+            .gap(space::SM)
+            .children(LINKS.into_iter().enumerate().map(|(ix, (label, url))| {
+                Button::new(("about-link", ix))
+                    .small()
+                    .outline()
+                    .label(label)
+                    .tooltip(url)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
+            }));
+        let mut rows = vec![
+            identity.into_any_element(),
+            field_row("Links", None, links, look).into_any_element(),
+            field_row("Version", None, self.update_status(look, cx), look).into_any_element(),
+        ];
+        rows.extend(self.update_mode_rows(look, cx));
+        rows.push(
+            field_row(
+                "Credits",
+                None,
+                note(
+                    "Built with FFmpeg, PipeWire, GPUI and gpui-kit. Cloud upload uses rclone.",
+                    look,
+                ),
+                look,
+            )
+            .into_any_element(),
+        );
+        rows
+    }
+
+    /// The check result, the release notes and the update buttons.
+    fn update_status(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let check = |label: &'static str, busy: bool, cx: &mut Context<Self>| {
+            Button::new("check-update")
+                .small()
+                .outline()
+                .label(label)
+                .tooltip("Ask GitHub for the latest release")
+                .disabled(busy)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SetupEvent::CheckUpdate)))
+        };
+        let line = |text: String| {
+            div()
+                .id("update-status")
+                .text_size(text::BODY)
+                .text_color(look.c(|p| p.text))
+                .child(text)
+                .test_support()
+        };
+        let busy = |text: String| {
+            h_flex()
+                .id("update-status")
+                .gap(space::SM)
+                .text_size(text::BODY)
+                .text_color(look.c(|p| p.text))
+                .child(Spinner::new().xsmall().color(look.c(|p| p.text_muted)))
+                .child(text)
+                .test_support()
+        };
+        let column = v_flex().w_full().gap(space::SM).items_start();
+        match &self.update {
+            UpdateState::Idle => {
+                column
+                    .child(line("Not checked yet.".into()))
+                    .child(check("Check now", false, cx))
+            }
+            UpdateState::Checking => column
+                .child(busy("Checking for updates...".into()))
+                .child(check("Check now", true, cx)),
+            UpdateState::UpToDate => column
+                .child(line(format!(
+                    "Revry {} is the latest version.",
+                    update::VERSION
+                )))
+                .child(check("Check now", false, cx)),
+            UpdateState::Available(release) => {
+                let can = self.opts.install.can_self_update();
+                let page = release.page.clone();
+                column
+                    .child(line(format!("Revry {} is available.", release.version)))
+                    .child(
+                        div()
+                            .id("update-notes")
+                            .text_size(text::DETAIL)
+                            .text_color(look.c(|p| p.text_muted))
+                            .child(update::plain_notes(&release.notes, NOTES_MAX)),
+                    )
+                    .children(self.opts.install.how_to_update().map(|how| note(how, look)))
+                    .child(
+                        h_flex()
+                            .gap(space::SM)
+                            .when(can, |el| {
+                                el.child(
+                                    Button::new("install-update")
+                                        .small()
+                                        .primary()
+                                        .label("Install")
+                                        .tooltip("Download, verify and install this version")
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(SetupEvent::InstallUpdate)
+                                        })),
+                                )
+                            })
+                            .when(!page.is_empty(), |el| {
+                                el.child(
+                                    Button::new("release-page")
+                                        .small()
+                                        .outline()
+                                        .label("Release page")
+                                        .tooltip(page.clone())
+                                        .on_click(
+                                            cx.listener(move |_, _, _, cx| cx.open_url(&page)),
+                                        ),
+                                )
+                            })
+                            .child(check("Check now", false, cx)),
+                    )
+            }
+            UpdateState::Installing(release) => column
+                .child(busy(format!("Installing Revry {}...", release.version)))
+                .child(check("Check now", true, cx)),
+            UpdateState::Ready(version) => column
+                .child(line(format!(
+                    "Revry {version} is ready. Restart to use it."
+                )))
+                .child(
+                    Button::new("restart-update")
+                        .small()
+                        .primary()
+                        .label("Restart")
+                        .tooltip("Close Revry and open the new version")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SetupEvent::Restart))),
+                ),
+            UpdateState::Failed(e) => column
+                .child(error_line("update-status", e.clone(), look))
+                .child(check("Check now", false, cx)),
+        }
+        .into_any_element()
+    }
+
     pub(super) fn render_settings(
         &mut self,
         category: Category,
@@ -617,7 +815,7 @@ impl Setup {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SetupEvent::RunWizard))),
             );
         let recommended: Option<AnyElement> = match category {
-            Category::Cloud => None,
+            Category::Cloud | Category::About => None,
             Category::Appearance => {
                 let already = self.look == (ThemeName::default(), TypePreset::default());
                 Some(
@@ -663,6 +861,7 @@ impl Setup {
             }
             Category::Cloud => (vec![self.cloud.clone().into_any_element()], Vec::new()),
             Category::Appearance => (self.appearance_rows(look, cx), Vec::new()),
+            Category::About => (self.about_rows(look, cx), Vec::new()),
         };
         let open = self.advanced[category as usize];
         let drawer = (!advanced.is_empty()).then(|| {

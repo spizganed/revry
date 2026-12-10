@@ -13,6 +13,7 @@ use revry_ui::edit::SaveBlock;
 use revry_ui::prefs::Prefs;
 use revry_ui::tokens::{Look, ThemeName};
 use revry_ui::ui::{self, DeckTab, ThemeDaylightPaper};
+use revry_ui::update::{InstallKind, UpdateMode, UpdateState};
 use revry_ui::{AppOptions, RevryApp};
 
 /// The fake rclone of the `revry-cloud` tests.
@@ -45,6 +46,8 @@ fn options(save_dir: &Path, cache: &Path) -> AppOptions {
         background: false,
         open: None,
         bench: None,
+        install: InstallKind::Other,
+        update_api: None,
     }
 }
 
@@ -546,6 +549,14 @@ async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContex
         );
         window.click("wizard-next", cx);
         window.render_frame(cx);
+        window.click("wizard-next", cx);
+        window.render_frame(cx);
+        assert!(window.find("update-mode").visible());
+        // This install cannot update itself: Install automatically is off.
+        assert_eq!(window.find(("update-mode", 0usize)).disabled(), Some(true));
+        assert_ne!(window.find(("update-mode", 1usize)).disabled(), Some(true));
+        window.click(("update-mode", 2usize), cx);
+        window.render_frame(cx);
         assert!(
             window
                 .find("wizard-next")
@@ -557,6 +568,7 @@ async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.read(cx).prefs().updates, UpdateMode::Off));
     cx.update(|cx| {
         assert_eq!(app.read(cx).screen(), ui::Screen::Main);
         assert!(app.read(cx).setup().is_none());
@@ -1185,4 +1197,179 @@ async fn running_app_picker_adds_an_app_to_the_allowlist(cx: &mut TestAppContext
         assert!(window.find(("app-chip", 0usize)).visible());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn about_shows_the_version_and_the_links(cx: &mut TestAppContext) {
+    use revry_ui::setup::Category;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (handle, _app) = recording_settings(dir.path(), cache.path(), cx).await;
+    let about = Category::ALL
+        .iter()
+        .position(|c| *c == Category::About)
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click(("settings-category", about), cx);
+        window.render_frame(cx);
+        assert!(window.find("about-version").visible());
+        // GitHub, Releases, Report a bug, Ko-fi.
+        for ix in 0..4usize {
+            assert!(window.find(("about-link", ix)).visible(), "link {ix}");
+        }
+        assert!(window.find("check-update").visible());
+        assert!(window.find("update-mode").visible());
+        // No release API in this test: Check now does nothing.
+        window.click("check-update", cx);
+        window.render_frame(cx);
+        assert!(window.find("update-status").visible());
+    })
+    .unwrap();
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A fake GitHub on 127.0.0.1 with release 9.9.9 whose AppImage is `image`.
+fn fake_github(image: &[u8]) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let release = format!(
+        r#"{{"tag_name":"v9.9.9","prerelease":false,"draft":false,"body":"New\n- a faster thing","html_url":"{base}/page","assets":[
+{{"name":"Revry-9.9.9-x86_64.AppImage","browser_download_url":"{base}/app"}},
+{{"name":"SHA256SUMS","browser_download_url":"{base}/sums"}}]}}"#
+    );
+    let sums = format!("{}  Revry-9.9.9-x86_64.AppImage\n", sha_hex(image));
+    let routes = [
+        ("/releases/latest", release.into_bytes()),
+        ("/app", image.to_vec()),
+        ("/sums", sums.into_bytes()),
+    ];
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { continue };
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let hit = routes.iter().find(|(p, _)| *p == path);
+            let (status, body) = match hit {
+                Some((_, b)) => ("200 OK", b.as_slice()),
+                None => ("404 Not Found", &b""[..]),
+            };
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(body);
+        }
+    });
+    base
+}
+
+#[gpui_kit::test]
+async fn a_new_release_shows_a_note_that_explains_how_to_update(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path(), cache.path());
+    opts.update_api = Some(fake_github(b"new image"));
+    let (handle, app) = open(opts, cx).await;
+    wait_for(
+        cx,
+        handle,
+        &app,
+        "the release",
+        |app, _| matches!(app.update_state(), UpdateState::Available(r) if r.version == "9.9.9"),
+    );
+    cx.update(|cx| assert!(app.read(cx).prefs().last_update_check > 0));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("update-banner").visible());
+        // A package install cannot install: it shows How to update.
+        assert!(window.try_find("update-install").is_none());
+        window.click("update-how", cx);
+        window.render_frame(cx);
+        assert!(window.find("update-notes").visible());
+        assert!(window.find("update-how-text").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn an_appimage_installs_the_release_and_offers_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let target = cache.path().join("Revry.AppImage");
+    std::fs::write(&target, "old image").unwrap();
+    let mut opts = options(dir.path(), cache.path());
+    opts.install = InstallKind::AppImage(target.clone());
+    opts.update_api = Some(fake_github(b"new image"));
+    let (handle, app) = open(opts, cx).await;
+    wait_for(cx, handle, &app, "the release", |app, _| {
+        matches!(app.update_state(), UpdateState::Available(_))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("update-install").visible());
+        window.click("update-install", cx);
+    })
+    .unwrap();
+    wait_for(
+        cx,
+        handle,
+        &app,
+        "the install",
+        |app, _| matches!(app.update_state(), UpdateState::Ready(v) if v == "9.9.9"),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("update-restart").visible());
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new image");
+}
+
+#[gpui_kit::test]
+async fn auto_mode_installs_without_a_click(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let target = cache.path().join("Revry.AppImage");
+    std::fs::write(&target, "old image").unwrap();
+    let mut opts = options(dir.path(), cache.path());
+    opts.install = InstallKind::AppImage(target.clone());
+    opts.prefs.updates = UpdateMode::Auto;
+    opts.update_api = Some(fake_github(b"new image"));
+    let (handle, app) = open(opts, cx).await;
+    wait_for(cx, handle, &app, "the install", |app, _| {
+        matches!(app.update_state(), UpdateState::Ready(_))
+    });
+    assert_eq!(std::fs::read(&target).unwrap(), b"new image");
+}
+
+#[gpui_kit::test]
+async fn off_mode_makes_no_request(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path(), cache.path());
+    opts.prefs.updates = UpdateMode::Off;
+    opts.update_api = Some(fake_github(b"new image"));
+    let (_handle, app) = open(opts, cx).await;
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(*app.read(cx).update_state(), UpdateState::Idle);
+        assert_eq!(app.read(cx).prefs().last_update_check, 0);
+    });
 }

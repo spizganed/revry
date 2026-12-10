@@ -31,6 +31,10 @@ serde_json = "1"
 # The same major versions that GPUI uses, so no second copy is built.
 image = { version = "0.25", default-features = false, features = ["png"] }
 async-channel = "2"
+# The same HTTP setup as revry-cloud (see its Cargo.toml).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "test-support"] }

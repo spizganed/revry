@@ -161,6 +161,11 @@ impl Setup {
                  stay on this PC too.",
                 vec![self.cloud.clone().into_any_element()],
             ),
+            Step::Updates => (
+                "Revry can look for a new version on GitHub. It sends no data about you or \
+                 your clips. You can change this later in Settings, About.",
+                self.update_mode_rows(look, cx),
+            ),
         };
         let body = v_flex()
             .id(("wizard-card", step.index()))
