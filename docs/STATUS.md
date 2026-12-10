@@ -22,7 +22,7 @@ The spec is `AGENTS_SPEC.md`. The structure is in `docs/ARCHITECTURE.md`.
 | M1 | Code done. Capture (portal, PipeWire DMA-BUF with SHM fallback, X11 MIT-SHM). The DMA-BUF path (ADR 006) is tested on NVIDIA: sway GLES (DMA-BUF only) to NVENC. The AMD and Intel path (DRM PRIME to VA-API) is built and unit-tested for its pure parts: not tested on hardware. Encode and the replay buffer pass tests with libx264. |
 | M2 | Multi-track audio, remux and Shrink done. The AV1 container crop reads the real coded size from the sequence header; the test uses libsvtav1. Not tested on a real VCN4 GPU. |
 | M3 | Daemon pipeline, config, allowlist, save cue, hotkeys, tray, IPC and CLI (including `revry shrink`) done. `revry-daemon --synthetic` runs the full loop in the IPC test. Not tested on a real desktop. |
-| M4 | Phases 1 to 3 done and seen in a headless session on the PC (screenshots only): window (gpui-kit 0.13.0, GPUI Fast), 3 themes, 2 type presets, library with thumbnails, status footer, player (NVDEC or VA-API at the shown size, about 25 % of one core for 1080p60 HEVC), editor deck (Video & Trim, Audio), Save, Shrink popover (tested with `revry-daemon --synthetic`, libx264). Not built: First-Launch Wizard, Settings, Upload popover. A partial version of these 3 is on the branch `wip/m4-setup` (not built). See `docs/design/ui.md`. |
+| M4 | Phases 1 to 3 done and seen in a headless session on the PC (screenshots only): window (gpui-kit 0.13.0, GPUI Fast), 3 themes, 2 type presets, library with thumbnails, status footer, player (NVDEC or VA-API at the shown size, about 25 % of one core for 1080p60 HEVC), editor deck (Video & Trim, Audio), Save, Shrink popover (tested with `revry-daemon --synthetic`, libx264). First-Launch Wizard, Settings and Upload popover done: UI tests pass, and the 5 wizard steps, the 6 Settings categories and the Upload popover were seen in a headless X11 session on the PC (fake rclone for the remote list). Not tested on the real KDE desktop. See `docs/design/ui.md`. |
 | M5 | rclone bridge done (tests use a fake rclone). Packaging files pass `desktop-file-validate`, `appstreamcli` and `bash -n`. No package is built. The release workflow has not run. |
 | M6 | Not started. |
 
@@ -33,10 +33,9 @@ The spec is `AGENTS_SPEC.md`. The structure is in `docs/ARCHITECTURE.md`.
    - X11 key repeat, and the halted state after a portal cancel.
    - The full 2 h soak test (`docs/test-plans/m3-soak.md`). A 30 min run on 2026-12-09 passed: 60 fps on a 165 Hz monitor, CPU 2.4 %, `RssAnon` steady at 164 MB after each pause and resume, 0 drops.
 2. Test the VA-API path (DMA-BUF capture and CPU frame upload) on AMD or Intel hardware. Nobody has this hardware now.
-3. M4: finish the First-Launch Wizard, Settings and Upload popover. Start from the branch `wip/m4-setup`: build it on the PC, fix it, then merge into `main`. Build and test the UI on the PC, because the phone has no GPU display.
-4. Test the UI on the real KDE desktop: Shrink with NVENC from the popover, and the player with a real game clip.
-5. V1 demo, when V1 is complete: a sample clip that Revry saved while the player moves at random in a game (Path of Exile) or uses Firefox on the desktop, and a screen recording of the whole `revry-ui` app. The UI must be polished before this demo.
-6. Release-time packaging steps: create the tag, generate `cargo-sources.json` for the Flatpak, set the AUR sums, add `.SRCINFO`, and run the `cargo packager` and `generate-rpm` builds once.
+3. Test the UI on the real KDE desktop: the wizard on a first launch (real PipeWire app list, GlobalShortcuts key), Settings Save with a running daemon, Shrink with NVENC from the popover, the player with a real game clip, and an upload with real rclone. Build and test the UI on the PC, because the phone has no GPU display.
+4. V1 demo, when V1 is complete: a sample clip that Revry saved while the player moves at random in a game (Path of Exile) or uses Firefox on the desktop, and a screen recording of the whole `revry-ui` app. The UI must be polished before this demo.
+5. Release-time packaging steps: create the tag, generate `cargo-sources.json` for the Flatpak, set the AUR sums, add `.SRCINFO`, and run the `cargo packager` and `generate-rpm` builds once.
 
 Known limits:
 
