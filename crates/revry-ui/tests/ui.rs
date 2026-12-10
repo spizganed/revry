@@ -1384,3 +1384,36 @@ async fn window_options_uses_desktop_app_id(cx: &mut TestAppContext) {
         assert_eq!(opts.app_id.as_deref(), Some("dev.revry.Revry"));
     });
 }
+
+#[gpui_kit::test]
+async fn sftp_form_shows_key_file_field_only_for_sftp(cx: &mut TestAppContext) {
+    use revry_ui::setup::Category;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let (handle, app) = open(options(dir.path(), cache.path()), cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        app.update(cx, |a, cx| a.open_settings(Category::Cloud, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("cloud-panel").visible());
+        assert!(window.try_find("sftp-key-file").is_none());
+        window.click(("provider-nas", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("sftp-key-file").visible());
+        window.click(("provider-nas", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sftp-key-file").is_none());
+    })
+    .unwrap();
+}

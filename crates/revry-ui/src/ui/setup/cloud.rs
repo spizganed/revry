@@ -76,6 +76,7 @@ struct Fields {
     host: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    key_file: Entity<InputState>,
     path: Entity<InputState>,
 }
 
@@ -147,6 +148,7 @@ impl CloudPanel {
             host: make("nas.local", false),
             user: make("User name", false),
             password: make("Password", true),
+            key_file: make("~/.ssh/id_ed25519 (optional)", false),
             path: make("clips", false),
         });
     }
@@ -165,6 +167,11 @@ impl CloudPanel {
                 host: v(&f.host),
                 user: v(&f.user),
                 password: v(&f.password),
+                key_file: if kind == NasKind::Sftp {
+                    v(&f.key_file)
+                } else {
+                    String::new()
+                },
                 path: v(&f.path),
             },
         })
@@ -483,11 +490,20 @@ impl CloudPanel {
                     NasKind::WebDav => ("URL", "User", "Password", "Folder"),
                     _ => ("Host", "User", "Password", "Folder"),
                 };
+                let sftp = kind == NasKind::Sftp;
                 v_flex()
                     .gap(space::SM)
                     .child(input(host, &f.host))
                     .child(input(user, &f.user))
                     .child(input(secret, &f.password))
+                    .when(sftp, |el| {
+                        el.child(
+                            input("Key file", &f.key_file)
+                                .id("sftp-key-file")
+                                .test_support(),
+                        )
+                        .child(note("Password is optional when a key file is set.", look))
+                    })
                     .child(input(path, &f.path))
                     .into_any_element()
             }

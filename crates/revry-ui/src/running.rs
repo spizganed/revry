@@ -6,8 +6,11 @@
 //! and `.exe`, so the list drops `.exe`.
 //!
 //! Sources, in order:
-//! 1. Steam games: a process tree under Steam's `reaper` (cmdline holds
-//!    `SteamLaunch AppId=<id>`). The title comes from `appmanifest_<id>.acf`.
+//! 1. Steam games: a process tree under Steam's `reaper` (`SteamLaunch AppId=<id>`),
+//!    a process with `SteamAppId` / `SteamGameId` in `/proc/<pid>/environ`, or a
+//!    process whose `/proc/<pid>/exe` or command line sits under
+//!    `steamapps/common/<installdir>`. The title comes from `appmanifest_<id>.acf`
+//!    and the icon from Steam's `appcache/librarycache`.
 //!    The game process is the helper-free descendant with the most CPU time.
 //! 2. Wine and Proton programs outside Steam: a process named `*.exe`.
 //! 3. Desktop apps: a process that a `.desktop` file names (`Exec`,
@@ -16,8 +19,7 @@
 //!
 //! Not done: Lutris and Heroic (the library is an SQLite file or an
 //! unstable JSON), the GPU load (NVIDIA has no `drm-engine` fdinfo and a
-//! total since start flags every browser), the Steam `environ` fallback
-//! (Steam starts every game, native too, under `reaper`).
+//! total since start flags every browser).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -82,6 +84,8 @@ struct Proc {
     ppid: u32,
     comm: String,
     args: Vec<String>,
+    exe: Option<PathBuf>,
+    steam_app_id: Option<String>,
     /// User and system CPU time, in clock ticks.
     ticks: u64,
 }
@@ -146,6 +150,10 @@ fn read_procs(root: &Path) -> HashMap<u32, Proc> {
             .ok()
             .and_then(|s| parse_stat(&s))
             .unwrap_or((0, 0));
+        let exe = std::fs::read_link(dir.join("exe")).ok();
+        let steam_app_id = std::fs::read(dir.join("environ"))
+            .ok()
+            .and_then(|raw| environ_app_id(&raw));
         out.insert(
             pid,
             Proc {
@@ -153,6 +161,8 @@ fn read_procs(root: &Path) -> HashMap<u32, Proc> {
                 ppid,
                 comm,
                 args,
+                exe,
+                steam_app_id,
                 ticks,
             },
         );
@@ -170,6 +180,31 @@ fn parse_stat(stat: &str) -> Option<(u32, u64)> {
     Some((ppid, ticks))
 }
 
+fn is_valid_app_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id != "0"
+}
+
+/// The Steam app ID from `/proc/<pid>/environ` (`SteamAppId` or `SteamGameId`).
+fn environ_app_id(raw: &[u8]) -> Option<String> {
+    let mut game_id = None;
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(v) = s.strip_prefix("SteamAppId=") {
+            if is_valid_app_id(v) {
+                return Some(v.to_string());
+            }
+        } else if game_id.is_none()
+            && let Some(v) = s.strip_prefix("SteamGameId=")
+            && is_valid_app_id(v)
+        {
+            game_id = Some(v.to_string());
+        }
+    }
+    game_id
+}
+
 /// The id of `SteamLaunch AppId=<id>` in a reaper command line.
 fn reaper_app_id(p: &Proc) -> Option<String> {
     if p.name() != "reaper" {
@@ -177,7 +212,7 @@ fn reaper_app_id(p: &Proc) -> Option<String> {
     }
     let pos = p.args.iter().position(|a| a == "SteamLaunch")?;
     let id = p.args.get(pos + 1)?.strip_prefix("AppId=")?;
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && id != "0").then(|| id.to_string())
+    is_valid_app_id(id).then(|| id.to_string())
 }
 
 /// Helpers that run beside a game: runtime, Wine and crash tools.
@@ -223,16 +258,23 @@ fn is_helper(name: &str) -> bool {
         || n.contains("crash")
 }
 
+/// Existing Steam installation roots under `home`.
+fn steam_roots(home: &Path) -> Vec<PathBuf> {
+    [
+        home.join(".local/share/Steam"),
+        home.join(".steam/steam"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ]
+    .into_iter()
+    .filter(|p| p.is_dir())
+    .collect()
+}
+
 /// Steam library folders: the Steam roots and the `path` lines of
 /// `libraryfolders.vdf`.
-fn steam_libraries(home: &Path) -> Vec<PathBuf> {
-    let roots = [
-        home.join(".steam/steam"),
-        home.join(".local/share/Steam"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ];
+fn steam_libraries(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
-    for root in &roots {
+    for root in roots {
         let apps = root.join("steamapps");
         if !apps.is_dir() {
             continue;
@@ -242,11 +284,16 @@ fn steam_libraries(home: &Path) -> Vec<PathBuf> {
                 if let Some((k, v)) = vdf_pair(line)
                     && k == "path"
                 {
-                    libs.push(PathBuf::from(v).join("steamapps"));
+                    let lib = PathBuf::from(v).join("steamapps");
+                    if !libs.contains(&lib) {
+                        libs.push(lib);
+                    }
                 }
             }
         }
-        libs.push(apps);
+        if !libs.contains(&apps) {
+            libs.push(apps);
+        }
     }
     libs
 }
@@ -261,15 +308,155 @@ fn vdf_pair(line: &str) -> Option<(String, String)> {
     Some((key.to_string(), value.replace("\\\\", "\\")))
 }
 
-fn steam_title(libs: &[PathBuf], id: &str) -> Option<String> {
-    libs.iter().find_map(|lib| {
-        let text = std::fs::read_to_string(lib.join(format!("appmanifest_{id}.acf"))).ok()?;
-        text.lines()
-            .filter_map(vdf_pair)
-            .find(|(k, _)| k == "name")
-            .map(|(_, v)| v)
-            .filter(|v| !v.is_empty())
-    })
+/// Parsed `appmanifest_<id>.acf` data across all Steam libraries.
+#[derive(Debug, Default)]
+struct SteamLibrary {
+    titles: HashMap<String, String>,
+    by_installdir: HashMap<String, String>,
+}
+
+impl SteamLibrary {
+    fn load(libs: &[PathBuf]) -> Self {
+        let mut out = Self::default();
+        for lib in libs {
+            let Ok(entries) = std::fs::read_dir(lib) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("appmanifest_") && n.ends_with(".acf"))
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(id) = stem.strip_prefix("appmanifest_") else {
+                    continue;
+                };
+                if !is_valid_app_id(id) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let (mut name, mut installdir) = (None, None);
+                for (k, v) in text.lines().filter_map(vdf_pair) {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if k == "name" && name.is_none() {
+                        name = Some(v);
+                    } else if k == "installdir" && installdir.is_none() {
+                        installdir = Some(v);
+                    }
+                    if name.is_some() && installdir.is_some() {
+                        break;
+                    }
+                }
+                if let Some(name) = name {
+                    out.titles.entry(id.to_string()).or_insert(name);
+                }
+                if let Some(dir) = installdir {
+                    out.by_installdir
+                        .entry(dir.to_lowercase())
+                        .or_insert_with(|| id.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn title(&self, id: &str) -> Option<String> {
+        self.titles.get(id).cloned()
+    }
+
+    /// Match a process whose exe or command line sits under
+    /// `steamapps/common/<installdir>/`.
+    fn path_app_id(&self, p: &Proc) -> Option<String> {
+        if self.by_installdir.is_empty() {
+            return None;
+        }
+        let exe = p.exe.as_ref().map(|e| e.to_string_lossy());
+        exe.as_deref()
+            .into_iter()
+            .chain(p.args.iter().map(String::as_str))
+            .find_map(|raw| {
+                let dir = steamapps_common_dir(raw)?;
+                self.by_installdir.get(&dir.to_lowercase()).cloned()
+            })
+    }
+}
+
+/// Extract `<dir>` from `.../steamapps/common/<dir>/...` (POSIX or Wine paths).
+fn steamapps_common_dir(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    let marker = "/steamapps/common/";
+    let start = lower.find(marker)? + marker.len();
+    let rest = normalized.get(start..)?;
+    let dir = rest.split('/').next()?;
+    (!dir.is_empty()).then(|| dir.to_string())
+}
+
+/// Find a Steam game's icon in `appcache/librarycache`. Checks both the
+/// nested `<appid>/` layout (hash icon, `icon.*`, header) and the flat
+/// `<appid>_icon.jpg` layout.
+fn steam_icon(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    for root in roots {
+        let cache = root.join("appcache/librarycache");
+        let dir = cache.join(id);
+        if dir.is_dir() {
+            for name in ["icon.png", "icon.jpg"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut hashes: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                                x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("png")
+                            })
+                            && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                                s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                    })
+                    .collect();
+                hashes.sort();
+                if let Some(p) = hashes.into_iter().next() {
+                    return Some(p);
+                }
+            }
+            for name in [
+                "logo.png",
+                "header.jpg",
+                "library_600x900.jpg",
+                "library_capsule.jpg",
+            ] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        for suffix in ["_icon.jpg", "_icon.png", "_logo.png", "_header.jpg"] {
+            let p = cache.join(format!("{id}{suffix}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -424,23 +611,36 @@ pub fn scan(roots: &ScanRoots, audio: &[AudioApp]) -> Vec<RunningApp> {
         }
     };
 
-    // 1. Steam games. Walk up from each process to a reaper.
-    let libs = steam_libraries(&roots.home);
+    // 1. Steam games: reaper ancestor, SteamAppId/SteamGameId environ, or steamapps path.
+    let sroots = steam_roots(&roots.home);
+    let libs = steam_libraries(&sroots);
+    let steam = SteamLibrary::load(&libs);
     let mut groups: HashMap<String, Vec<(&Proc, usize)>> = HashMap::new();
     let mut in_steam: HashSet<u32> = HashSet::new();
     for p in procs.values() {
+        let mut matched: Option<(String, usize)> = None;
         let (mut cur, mut depth) = (p.ppid, 0);
         while let Some(parent) = procs.get(&cur) {
             depth += 1;
             if let Some(id) = reaper_app_id(parent) {
-                groups.entry(id).or_default().push((p, depth));
-                in_steam.insert(p.pid);
+                matched = Some((id, depth));
                 break;
             }
             if depth > 64 || parent.ppid == cur {
                 break;
             }
             cur = parent.ppid;
+        }
+        if matched.is_none() {
+            matched = p
+                .steam_app_id
+                .clone()
+                .or_else(|| steam.path_app_id(p))
+                .map(|id| (id, 0));
+        }
+        if let Some((id, depth)) = matched {
+            groups.entry(id).or_default().push((p, depth));
+            in_steam.insert(p.pid);
         }
     }
     let mut ids: Vec<&String> = groups.keys().collect();
@@ -452,14 +652,15 @@ pub fn scan(roots: &ScanRoots, audio: &[AudioApp]) -> Vec<RunningApp> {
             .max_by_key(|(p, depth)| (p.ticks, *depth, p.pid));
         let Some((p, _)) = best else { continue };
         let name = strip_exe(&p.name());
-        let title = steam_title(&libs, id).unwrap_or_else(|| name.clone());
+        let title = steam.title(id).unwrap_or_else(|| name.clone());
+        let icon = steam_icon(&sroots, id);
         let sound = sound_of(&name, &title);
         push(
             &mut out,
             RunningApp {
                 name,
                 title,
-                icon: None,
+                icon,
                 game: true,
                 sound,
             },
@@ -518,12 +719,17 @@ pub fn scan(roots: &ScanRoots, audio: &[AudioApp]) -> Vec<RunningApp> {
     for a in audio {
         if let Some(bin) = a.binary.as_deref().filter(|b| !b.trim().is_empty()) {
             let bin = bin.rsplit('/').next().unwrap_or(bin);
+            let name = strip_exe(bin);
+            let icon = index
+                .get(&norm(&name))
+                .and_then(|d| d.icon.as_deref())
+                .and_then(|i| find_icon(&roots.data_dirs, i));
             push(
                 &mut out,
                 RunningApp {
-                    name: strip_exe(bin),
+                    name,
                     title: a.name.clone(),
-                    icon: None,
+                    icon,
                     game: false,
                     sound: true,
                 },
@@ -575,6 +781,16 @@ mod tests {
                 &format!("{dir}/stat"),
                 &format!("{pid} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 1 0 0"),
             );
+        }
+
+        fn environ(&self, pid: u32, vars: &[&str]) {
+            self.write(&format!("proc/{pid}/environ"), &(vars.join("\0") + "\0"));
+        }
+
+        fn exe_link(&self, pid: u32, target: &Path) {
+            let p = self.dir.path().join(format!("proc/{pid}/exe"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, p).unwrap();
         }
     }
 
@@ -823,5 +1039,94 @@ mod tests {
         assert_eq!(names(&apps), ["B", "mpv", "music", "alpha", "zed"]);
         assert!(apps[1].sound && apps[2].sound && !apps[3].sound);
         assert_eq!(apps[1].title, "mpv Media Player");
+    }
+
+    #[test]
+    fn steam_launcher_matches_environ_and_secondary_library_with_nested_icon() {
+        let f = Fixture::new();
+        let extra = f.dir.path().join("extra-steam");
+        f.write(
+            "home/.local/share/Steam/steamapps/libraryfolders.vdf",
+            &format!(
+                "\"libraryfolders\"\n{{\n\t\"0\"\n\t{{\n\t\t\"path\"\t\t\"{}\"\n\t}}\n}}\n",
+                extra.display()
+            ),
+        );
+        f.write(
+            "extra-steam/steamapps/appmanifest_230410.acf",
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"230410\"\n\t\"name\"\t\t\"Warframe\"\n\t\"installdir\"\t\t\"Warframe\"\n}\n",
+        );
+        let hash_icon = "home/.local/share/Steam/appcache/librarycache/230410/6b0312cda02f5f777efa2f3318c307ff9acafbb5.jpg";
+        f.write(hash_icon, "jpg");
+        f.write(
+            "home/.local/share/Steam/appcache/librarycache/230410/header.jpg",
+            "jpg",
+        );
+        // Detached launcher (ppid = 1, no reaper ancestor), identified by SteamAppId.
+        f.proc(50, 1, "Launcher.exe", &["C:\\Tools\\Launcher.exe"], 40);
+        f.environ(50, &["HOME=/home/u", "SteamAppId=230410"]);
+
+        // Second game identified only by SteamGameId, with flat librarycache icon.
+        f.write(
+            "extra-steam/steamapps/appmanifest_730.acf",
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike 2\"\n\t\"installdir\"\t\t\"Counter-Strike Global Offensive\"\n}\n",
+        );
+        let flat_icon = "home/.local/share/Steam/appcache/librarycache/730_icon.jpg";
+        f.write(flat_icon, "jpg");
+        f.proc(51, 1, "cs2", &["/opt/cs2"], 30);
+        f.environ(51, &["SteamGameId=730"]);
+
+        let apps = scan(&f.roots(), &[]);
+        assert_eq!(apps.len(), 2);
+        let cs2 = apps.iter().find(|a| a.name == "cs2").unwrap();
+        assert_eq!(cs2.title, "Counter-Strike 2");
+        assert_eq!(
+            cs2.icon.as_deref(),
+            Some(f.dir.path().join(flat_icon).as_path())
+        );
+        let wf = apps.iter().find(|a| a.name == "Launcher").unwrap();
+        assert_eq!(wf.title, "Warframe");
+        assert!(wf.game);
+        assert_eq!(
+            wf.icon.as_deref(),
+            Some(f.dir.path().join(hash_icon).as_path())
+        );
+    }
+
+    #[test]
+    fn steam_game_matches_steamapps_path_in_cmdline_and_exe() {
+        let f = Fixture::new();
+        f.write(
+            "home/.local/share/Steam/steamapps/appmanifest_230410.acf",
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"230410\"\n\t\"name\"\t\t\"Warframe\"\n\t\"installdir\"\t\t\"Warframe\"\n}\n",
+        );
+        f.write(
+            "home/.local/share/Steam/steamapps/appmanifest_570.acf",
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"name\"\t\t\"Dota 2\"\n\t\"installdir\"\t\t\"dota 2 beta\"\n}\n",
+        );
+        // Wine cmdline path without reaper or environ.
+        f.proc(
+            60,
+            1,
+            "Launcher.exe",
+            &["Z:\\mnt\\games\\SteamLibrary\\steamapps\\common\\Warframe\\Tools\\Launcher.exe"],
+            20,
+        );
+        // Native /proc/<pid>/exe symlink without reaper or environ.
+        f.proc(61, 1, "dota2", &["dota2"], 20);
+        let target = f
+            .dir
+            .path()
+            .join("home/.local/share/Steam/steamapps/common/dota 2 beta/game/bin/dota2");
+        f.exe_link(61, &target);
+
+        let apps = scan(&f.roots(), &[]);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].title, "Dota 2");
+        assert_eq!(apps[0].name, "dota2");
+        assert!(apps[0].game);
+        assert_eq!(apps[1].title, "Warframe");
+        assert_eq!(apps[1].name, "Launcher");
+        assert!(apps[1].game);
     }
 }

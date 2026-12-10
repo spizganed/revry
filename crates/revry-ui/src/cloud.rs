@@ -80,6 +80,8 @@ pub enum ConnectForm {
         host: String,
         user: String,
         password: String,
+        /// Private key file path for SFTP; makes `password` optional.
+        key_file: String,
         path: String,
     },
 }
@@ -97,6 +99,14 @@ pub fn form_block(form: &ConnectForm) -> Option<&'static str> {
         ),
         ConnectForm::Nas { host, .. } if host.trim().is_empty() => {
             Some("Enter the host or the address of the server.")
+        }
+        ConnectForm::Nas {
+            kind: NasKind::Sftp,
+            password,
+            key_file,
+            ..
+        } if password.is_empty() && key_file.trim().is_empty() => {
+            Some("Enter a password or a key file.")
         }
         ConnectForm::Nas {
             kind: NasKind::S3,
@@ -134,13 +144,20 @@ pub fn connect(
             host,
             user,
             password,
+            key_file,
             path,
         } => {
+            let key = key_file.trim();
+            let secret = if *kind == NasKind::Sftp && !key.is_empty() {
+                NasSecret::KeyFile(expand_tilde(key))
+            } else {
+                NasSecret::Password(password.clone())
+            };
             let remote = rc.add_nas(&NasForm {
                 kind: *kind,
                 host: host.trim().to_string(),
                 user: user.trim().to_string(),
-                secret: NasSecret::Password(password.clone()),
+                secret,
                 path: path.trim().to_string(),
             })?;
             if let Err(e) = rc.test_connection(&remote, path.trim(), TEST_TIMEOUT) {
@@ -150,6 +167,19 @@ pub fn connect(
             Ok(remote)
         }
     }
+}
+
+/// Expand a leading `~/` to `$HOME/`.
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    path.to_string()
 }
 
 /// Remove a remote.
@@ -271,6 +301,7 @@ mod tests {
             host: host.into(),
             user: "me".into(),
             password: "secret".into(),
+            key_file: String::new(),
             path: path.into(),
         };
         assert!(form_block(&form("", "clips")).is_some());
@@ -281,6 +312,37 @@ mod tests {
             "revry_sftp"
         );
         assert_eq!(list(&paths).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sftp_key_file_makes_password_optional_and_writes_key_file() {
+        let (_dir, paths) = fake();
+        let empty = ConnectForm::Nas {
+            kind: NasKind::Sftp,
+            host: "nas.local".into(),
+            user: "me".into(),
+            password: String::new(),
+            key_file: String::new(),
+            path: "clips".into(),
+        };
+        assert!(form_block(&empty).is_some());
+
+        let with_key = ConnectForm::Nas {
+            kind: NasKind::Sftp,
+            host: "nas.local".into(),
+            user: "me".into(),
+            password: String::new(),
+            key_file: "/home/me/.ssh/id_ed25519".into(),
+            path: "clips".into(),
+        };
+        assert_eq!(form_block(&with_key), None);
+        assert_eq!(
+            connect(&paths, &with_key, &mut |_| {}).unwrap(),
+            "revry_sftp"
+        );
+        let conf = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(conf.contains("key_file = /home/me/.ssh/id_ed25519"));
+        assert!(!conf.contains("pass ="));
     }
 
     #[test]

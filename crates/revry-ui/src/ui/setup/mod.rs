@@ -1640,31 +1640,42 @@ impl gpui_kit::Focusable for Setup {
     }
 }
 
+/// Letter badge shown when an app has no icon or while the icon loads.
+fn letter_icon(title: &str, look: &Look) -> AnyElement {
+    div()
+        .size(size::TARGET)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(size::RADIUS)
+        .bg(look.c(|p| p.hover))
+        .text_size(text::BODY)
+        .text_color(look.c(|p| p.text_muted))
+        .child(
+            title
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default(),
+        )
+        .into_any_element()
+}
+
 /// One row of the picker without its button: icon, title and process
 /// name, and a Game tag.
 fn running_row(app: &RunningApp, ix: usize, added: bool, look: &Look) -> Stateful<Div> {
     let icon: AnyElement = match &app.icon {
-        Some(path) => img(path.clone())
-            .size(size::TARGET)
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
-        None => div()
-            .size(size::TARGET)
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(size::RADIUS)
-            .bg(look.c(|p| p.hover))
-            .text_size(text::BODY)
-            .text_color(look.c(|p| p.text_muted))
-            .child(
-                app.title
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_default(),
-            )
-            .into_any_element(),
+        Some(path) => {
+            let title = app.title.clone();
+            let look = *look;
+            img(path.clone())
+                .size(size::TARGET)
+                .rounded(size::RADIUS)
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || letter_icon(&title, &look))
+                .into_any_element()
+        }
+        None => letter_icon(&app.title, look),
     };
     h_flex()
         .id(("running-row", ix))
