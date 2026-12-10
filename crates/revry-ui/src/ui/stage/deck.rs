@@ -11,14 +11,18 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, relative};
+use gpui_kit::{
+    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    StyledImage, canvas, div, img, relative,
+};
 
 use super::{Load, Stage, reveal, tick_steps};
-use crate::ui::widgets::{SlideMark, choice};
 use crate::assets::{VOLUME_ON, VOLUME_X};
 use crate::edit::{self, Format, Handle};
 use crate::library::{format_duration, format_timecode};
 use crate::tokens::{DIM_OUTSIDE, HANDLE_HOVER, Look, size, space, text};
+use crate::ui::widgets::{SlideMark, choice};
 
 /// The tabs of the deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

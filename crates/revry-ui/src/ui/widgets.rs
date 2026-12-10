@@ -278,7 +278,11 @@ pub fn note(text_: impl Into<SharedString>, look: &Look) -> Div {
 }
 
 /// An error line: a warning icon and the text in `danger_text`.
-pub fn error_line(id: impl Into<ElementId>, text_: impl Into<SharedString>, look: &Look) -> Stateful<Div> {
+pub fn error_line(
+    id: impl Into<ElementId>,
+    text_: impl Into<SharedString>,
+    look: &Look,
+) -> Stateful<Div> {
     let color = look.c(|p| p.danger_text);
     h_flex()
         .id(id)

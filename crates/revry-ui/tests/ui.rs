@@ -489,7 +489,10 @@ async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("wizard").visible());
-        assert!(window.try_find("sidebar-content").is_none(), "no library behind it");
+        assert!(
+            window.try_find("sidebar-content").is_none(),
+            "no library behind it"
+        );
         assert_eq!(window.find("wizard-back").disabled(), Some(true));
         // Specific apps without an app blocks Next and says why.
         window.click(("capture-mode", 1usize), cx);
@@ -501,6 +504,11 @@ async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContex
         window.click("app-input", cx);
         window.input("cs2", cx);
         window.press("enter", cx);
+    })
+    .unwrap();
+    // The input sends Enter as an event: it arrives when the update ends.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_ne!(window.find("wizard-next").disabled(), Some(true));
         assert!(window.find(("app-chip", 0usize)).visible());
@@ -524,10 +532,19 @@ async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContex
     cx.update(|cx| assert_eq!(setup.read(cx).mode(), Mode::Wizard(Step::Keys)));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find("change-key").visible(), "X11 has the key recorder");
+        assert!(
+            window.find("change-key").visible(),
+            "X11 has the key recorder"
+        );
         window.click("wizard-next", cx);
         window.render_frame(cx);
-        assert!(window.find("wizard-next").description().unwrap().contains("start"));
+        assert!(
+            window
+                .find("wizard-next")
+                .description()
+                .unwrap()
+                .contains("start")
+        );
         window.click("wizard-next", cx);
     })
     .unwrap();
@@ -554,7 +571,11 @@ async fn settings_change_saves_config_and_recommended_resets(cx: &mut TestAppCon
     let opts = options(dir.path(), cache.path());
     let config_path = opts.config_path.clone();
     std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-    std::fs::write(&config_path, "# my clips\nsave_dir = \"/tmp/x\"\nfuture_key = 1\n").unwrap();
+    std::fs::write(
+        &config_path,
+        "# my clips\nsave_dir = \"/tmp/x\"\nfuture_key = 1\n",
+    )
+    .unwrap();
     let (handle, app) = open(opts, cx).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -579,9 +600,14 @@ async fn settings_change_saves_config_and_recommended_resets(cx: &mut TestAppCon
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(app.read(cx).config().buffer_seconds, Some(30)));
     let text = std::fs::read_to_string(&config_path).unwrap();
-    assert!(text.contains("# my clips") && text.contains("future_key = 1"), "{text}");
+    assert!(
+        text.contains("# my clips") && text.contains("future_key = 1"),
+        "{text}"
+    );
     assert_eq!(
-        revry_core::Config::load(&config_path).unwrap().buffer_seconds,
+        revry_core::Config::load(&config_path)
+            .unwrap()
+            .buffer_seconds,
         Some(30)
     );
     let setup = setup_of(&app, cx);
@@ -621,7 +647,10 @@ async fn upload_popover_lists_remotes_and_uploads(cx: &mut TestAppContext) {
     })
     .unwrap();
     wait_for(cx, handle, &app, "the remote list", |app, cx| {
-        matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Ready(_))
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Ready(_)
+        )
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -636,9 +665,13 @@ async fn upload_popover_lists_remotes_and_uploads(cx: &mut TestAppContext) {
     )
     .unwrap();
     cx.update(|cx| stage.update(cx, |s, cx| s.open_upload(cx)));
-    wait_for(cx, handle, &app, "the remote", |app, cx| {
-        matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Ready(l) if !l.is_empty())
-    });
+    wait_for(
+        cx,
+        handle,
+        &app,
+        "the remote",
+        |app, cx| matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Ready(l) if !l.is_empty()),
+    );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("upload-remotes").visible());
@@ -656,11 +689,18 @@ async fn upload_popover_lists_remotes_and_uploads(cx: &mut TestAppContext) {
     })
     .unwrap();
     wait_for(cx, handle, &app, "the popover", |app, cx| {
-        matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Ready(_))
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Ready(_)
+        )
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("connect-provider-link", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("cloud-panel").visible());
     })
@@ -687,14 +727,19 @@ async fn upload_without_rclone_says_what_to_do(cx: &mut TestAppContext) {
         assert!(upload.description().unwrap().contains("still opening"));
     })
     .unwrap();
-    wait_for(cx, handle, &app, "the first frame", |app, cx| app.stage().read(cx).is_ready());
+    wait_for(cx, handle, &app, "the first frame", |app, cx| {
+        app.stage().read(cx).is_ready()
+    });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("upload", cx);
     })
     .unwrap();
     wait_for(cx, handle, &app, "the error", |app, cx| {
-        matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Failed(_))
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Failed(_)
+        )
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);

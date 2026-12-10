@@ -129,9 +129,9 @@ impl Setup {
                     look,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.reset_recommended(Category::Recording, cx)
-                }));
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.reset_recommended(Category::Recording, cx)),
+                );
                 let control = h_flex().gap(space::MD).child(button).child(note(
                     if in_use {
                         "In use: the defaults for this GPU."

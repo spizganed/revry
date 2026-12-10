@@ -20,8 +20,8 @@ use gpui_kit::component::{IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString,
- Styled, Subscription, Task, Window, div,
+    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString, Styled,
+    Subscription, Task, Window, div,
 };
 use revry_core::ipc::{DaemonInfo, HotkeyBackend, HotkeyInfo};
 use revry_core::{CaptureMode, Config, ContainerKind};
@@ -50,7 +50,7 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetupEvent {
     /// `config.toml` was written. `finish` is true when the wizard ended.
-    Saved { config: Config, finish: bool },
+    Saved { config: Box<Config>, finish: bool },
     /// Leave the settings page.
     Close,
     /// Change the look (Appearance). `ui.toml` keeps it.
@@ -75,7 +75,7 @@ pub struct SetupOptions {
 enum Gpu {
     Unknown,
     Probing,
-    Ready(GpuReport),
+    Ready(Box<GpuReport>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +133,9 @@ fn parse_num(text: &str, (lo, hi): (u32, u32)) -> Result<Option<u32>, String> {
     }
     match t.parse::<u32>() {
         Ok(v) if (lo..=hi).contains(&v) => Ok(Some(v)),
-        _ => Err(format!("Enter a whole number from {lo} to {hi}, or leave it empty.")),
+        _ => Err(format!(
+            "Enter a whole number from {lo} to {hi}, or leave it empty."
+        )),
     }
 }
 
@@ -203,7 +205,7 @@ impl Setup {
         let cloud = cx.new(|cx| CloudPanel::new(opts.cloud.clone(), cx));
         let mut tasks = Vec::new();
         let gpu = match &info {
-            Some(i) => Gpu::Ready(GpuReport::from(i)),
+            Some(i) => Gpu::Ready(Box::new(GpuReport::from(i))),
             // The wizard runs before the daemon, so it probes by itself.
             // The settings page does not: a clip may play on the GPU.
             None if opts.background && matches!(mode, Mode::Wizard(_)) => {
@@ -214,7 +216,7 @@ impl Setup {
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if this.gpu == Gpu::Probing {
-                            this.gpu = Gpu::Ready(report);
+                            this.gpu = Gpu::Ready(Box::new(report));
                             cx.notify();
                         }
                     });
@@ -307,7 +309,7 @@ impl Setup {
     /// Facts from the daemon (`Info`). They replace the UI probe.
     pub fn set_info(&mut self, info: Option<DaemonInfo>, cx: &mut Context<Self>) {
         if let Some(i) = &info {
-            self.gpu = Gpu::Ready(GpuReport::from(i));
+            self.gpu = Gpu::Ready(Box::new(GpuReport::from(i)));
         }
         self.info = info;
         cx.notify();
@@ -315,7 +317,7 @@ impl Setup {
 
     /// Set the GPU facts directly (tests and screenshots).
     pub fn set_gpu(&mut self, report: GpuReport, cx: &mut Context<Self>) {
-        self.gpu = Gpu::Ready(report);
+        self.gpu = Gpu::Ready(Box::new(report));
         cx.notify();
     }
 
@@ -383,17 +385,15 @@ impl Setup {
     /// makes them.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.inputs.app.is_none() {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Process name, e.g. cs2"));
-            self._subs
-                .push(cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Process name, e.g. cs2"));
+            self._subs.push(
+                cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                     InputEvent::PressEnter { .. } => this.add_app(cx),
-                    InputEvent::Change => {
-                        if this.app_error.take().is_some() {
-                            cx.notify();
-                        }
-                    }
+                    InputEvent::Change if this.app_error.take().is_some() => cx.notify(),
                     _ => {}
-                }));
+                }),
+            );
             self.inputs.app = Some(input);
         }
         if self.inputs.dir.is_none() {
@@ -414,10 +414,13 @@ impl Setup {
         }
         if self.inputs.nums.is_empty() {
             for num in Num::ALL {
-                let value = num.get(&self.draft).map(|v| v.to_string()).unwrap_or_default();
+                let value = num
+                    .get(&self.draft)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
                 let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-                self._subs
-                    .push(cx.subscribe(&input, move |this, input, ev: &InputEvent, cx| {
+                self._subs.push(
+                    cx.subscribe(&input, move |this, input, ev: &InputEvent, cx| {
                         let text = input.read(cx).value().to_string();
                         let parsed = parse_num(&text, num.range());
                         let Some((_, field)) = this.inputs.nums.iter_mut().find(|(n, _)| *n == num)
@@ -442,7 +445,8 @@ impl Setup {
                             }
                             _ => {}
                         }
-                    }));
+                    }),
+                );
                 self.inputs.nums.push((
                     num,
                     NumField {
@@ -464,8 +468,13 @@ impl Setup {
                 dir.update(cx, |s, cx| s.set_value(value, window, cx));
             }
             for (num, field) in &self.inputs.nums {
-                let value = num.get(&self.draft).map(|v| v.to_string()).unwrap_or_default();
-                field.input.update(cx, |s, cx| s.set_value(value, window, cx));
+                let value = num
+                    .get(&self.draft)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                field
+                    .input
+                    .update(cx, |s, cx| s.set_value(value, window, cx));
             }
         }
     }
@@ -607,7 +616,9 @@ impl Setup {
             return;
         }
         if let Err(e) = self.draft.save(&self.opts.config_path) {
-            self.save_error = Some(format!("{e}. Nothing was saved. Fix the file, then save again."));
+            self.save_error = Some(format!(
+                "{e}. Nothing was saved. Fix the file, then save again."
+            ));
             cx.notify();
             return;
         }
@@ -622,7 +633,7 @@ impl Setup {
             self.show_note(text, cx);
         }
         cx.emit(SetupEvent::Saved {
-            config: self.draft.clone(),
+            config: Box::new(self.draft.clone()),
             finish,
         });
         cx.notify();
@@ -659,7 +670,12 @@ impl Setup {
 
     // Shared sections. Each returns its rows; the layouts add titles.
 
-    pub(super) fn capture_rows(&self, wizard: bool, look: &Look, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn capture_rows(
+        &self,
+        wizard: bool,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let mode_ix = match &self.draft.capture {
             CaptureMode::Desktop { .. } => 0,
             CaptureMode::Allowlist { .. } => 1,
@@ -667,7 +683,10 @@ impl Setup {
         };
         let mut segments = vec![
             Segment::new("Desktop", "Buffer the desktop all the time"),
-            Segment::new("Specific apps", "Buffer only while an app from the list runs"),
+            Segment::new(
+                "Specific apps",
+                "Buffer only while an app from the list runs",
+            ),
         ];
         if !wizard {
             segments.push(Segment::new("Manual", "Buffer only after you press Resume"));
@@ -683,9 +702,8 @@ impl Setup {
                 entity.update(cx, |this, cx| {
                     this.edit(cx, |c| {
                         c.capture = match (ix, &c.capture) {
-                            (0, CaptureMode::Desktop { .. }) | (1, CaptureMode::Allowlist { .. }) => {
-                                c.capture.clone()
-                            }
+                            (0, CaptureMode::Desktop { .. })
+                            | (1, CaptureMode::Allowlist { .. }) => c.capture.clone(),
                             (0, _) => CaptureMode::default(),
                             (1, _) => CaptureMode::Allowlist { apps: Vec::new() },
                             _ => CaptureMode::Manual,
@@ -720,9 +738,8 @@ impl Setup {
             Segment::new("Active", "The monitor with the focused window").disabled_because(reason),
         ];
         for n in 1..=count {
-            segments.push(
-                Segment::new(n.to_string(), format!("Monitor {n}")).disabled_because(reason),
-            );
+            segments
+                .push(Segment::new(n.to_string(), format!("Monitor {n}")).disabled_because(reason));
         }
         let selected = if monitor == "active" {
             Some(0)
@@ -755,7 +772,12 @@ impl Setup {
         field_row("Monitor", Some(hint), picker, look)
     }
 
-    fn allowlist_row(&self, apps: &[String], look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+    fn allowlist_row(
+        &self,
+        apps: &[String],
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let chips = apps.iter().enumerate().map(|(ix, app)| {
             h_flex()
                 .id(("app-chip", ix))
@@ -781,6 +803,7 @@ impl Setup {
                         .tooltip(format!("Remove {app}"))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_app(ix, cx))),
                 )
+                .test_support()
         });
         let editor = v_flex()
             .gap(space::SM)
@@ -789,10 +812,9 @@ impl Setup {
                     .gap(space::SM)
                     .when_some(self.inputs.app.clone(), |el, input| {
                         el.child(
-                            div().w(size::FIELD_W).child(
-                                Input::new(&input).id("app-input")
-                                    .small(),
-                            ),
+                            div()
+                                .w(size::FIELD_W)
+                                .child(Input::new(&input).id("app-input").small()),
                         )
                     })
                     .child(
@@ -805,7 +827,9 @@ impl Setup {
                             .on_click(cx.listener(|this, _, _, cx| this.add_app(cx))),
                     ),
             )
-            .when_some(self.app_error, |el, e| el.child(error_line("app-error", e, look)))
+            .when_some(self.app_error, |el, e| {
+                el.child(error_line("app-error", e, look))
+            })
             .map(|el| {
                 if apps.is_empty() {
                     el.child(note(
@@ -814,7 +838,13 @@ impl Setup {
                         look,
                     ))
                 } else {
-                    el.child(h_flex().id("app-chips").flex_wrap().gap(space::SM).children(chips))
+                    el.child(
+                        h_flex()
+                            .id("app-chips")
+                            .flex_wrap()
+                            .gap(space::SM)
+                            .children(chips),
+                    )
                 }
             });
         field_row(
@@ -864,17 +894,15 @@ impl Setup {
                 .border_color(look.c(|p| p.border))
                 .rounded(size::RADIUS)
                 .children(apps.iter().enumerate().map(|(ix, app)| {
-                    let route = if split {
-                        app.route.label()
-                    } else {
-                        "Game"
-                    };
+                    let route = if split { app.route.label() } else { "Game" };
                     h_flex()
                         .id(("audio-app", ix))
                         .h(size::LANE)
                         .px(space::MD)
                         .gap(space::MD)
-                        .when(ix > 0, |el| el.border_t_1().border_color(look.c(|p| p.border)))
+                        .when(ix > 0, |el| {
+                            el.border_t_1().border_color(look.c(|p| p.border))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -1073,7 +1101,9 @@ impl Setup {
                         .child(note("Esc cancels", look))
                         .test_support(),
                 )
-                .when_some(self.key_error, |el, e| el.child(error_line("key-error", e, look)))
+                .when_some(self.key_error, |el, e| {
+                    el.child(error_line("key-error", e, look))
+                })
                 .into_any_element()
         } else {
             h_flex()
@@ -1085,9 +1115,9 @@ impl Setup {
                         .outline()
                         .label("Change")
                         .tooltip("Record a new save key")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_key_recording(window, cx)
-                        })),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_key_recording(window, cx)),
+                        ),
                 )
                 .into_any_element()
         };
@@ -1170,7 +1200,12 @@ impl Setup {
 }
 
 /// A short progress line: a spinner after `PROGRESS_DELAY`, then the text.
-pub(super) fn busy_line(id: &'static str, since: Instant, text_: impl Into<SharedString>, look: &Look) -> AnyElement {
+pub(super) fn busy_line(
+    id: &'static str,
+    since: Instant,
+    text_: impl Into<SharedString>,
+    look: &Look,
+) -> AnyElement {
     let late = since.elapsed() >= PROGRESS_DELAY;
     h_flex()
         .id(id)
@@ -1187,10 +1222,17 @@ impl Render for Setup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
         let look = *Look::global(cx);
-        match self.mode {
-            Mode::Wizard(step) => self.render_wizard(step, &look, window, cx).into_any_element(),
-            Mode::Settings(category) => self.render_settings(category, &look, cx).into_any_element(),
-        }
+        let page = match self.mode {
+            Mode::Wizard(step) => self
+                .render_wizard(step, &look, window, cx)
+                .into_any_element(),
+            Mode::Settings(category) => {
+                self.render_settings(category, &look, cx).into_any_element()
+            }
+        };
+        // The page holds the focus, so the window keys (Escape, Ctrl+S)
+        // reach the app while no field has the focus.
+        div().size_full().track_focus(&self.focus).child(page)
     }
 }
 

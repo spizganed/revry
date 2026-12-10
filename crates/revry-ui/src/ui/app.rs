@@ -20,8 +20,8 @@ use revry_core::Config;
 use revry_core::ipc::{DaemonInfo, Request, Response};
 
 use super::setup::{Mode, Setup, SetupEvent, SetupOptions};
-use super::stage::{EmptyHint, Stage, StageClip, StageEvent};
 use super::stage::reveal;
+use super::stage::{EmptyHint, Stage, StageClip, StageEvent};
 use super::widgets::{dot, message};
 use super::*;
 use crate::daemon::{self, DaemonState, FooterAction, Tone};
@@ -80,6 +80,7 @@ pub struct RevryApp {
     _setup_events: Option<gpui_kit::Subscription>,
     _tasks: Vec<Task<()>>,
     _stage_events: gpui_kit::Subscription,
+    _focus_lost: gpui_kit::Subscription,
 }
 
 impl RevryApp {
@@ -95,15 +96,24 @@ impl RevryApp {
                 opts.cloud.clone(),
             )
         });
-        let stage_events = cx.subscribe_in(&stage, window, |this, _, ev: &StageEvent, window, cx| {
-            match ev {
+        let stage_events = cx.subscribe_in(
+            &stage,
+            window,
+            |this, _, ev: &StageEvent, window, cx| match ev {
                 StageEvent::Created { path, source } => this.on_created(path, source, cx),
                 StageEvent::OpenCloud => this.open_settings(Category::Cloud, window, cx),
-            }
-        });
+            },
+        );
         let (thumbs, thumb_rx) = async_channel::unbounded::<Clip>();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // A focused control can leave the tree: a popover closes when its
+        // job starts, a page closes. Keys then reach no view, so the
+        // shortcuts stop. Give the focus back to the current screen.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| match this.screen {
+            Screen::Main => window.focus(&this.focus, cx),
+            Screen::Settings | Screen::Wizard => this.focus_setup(window, cx),
+        });
 
         let mut tasks = Vec::new();
         // FFmpeg runs on the background executor. The results come back to
@@ -176,6 +186,7 @@ impl RevryApp {
             _setup_events: None,
             _tasks: tasks,
             _stage_events: stage_events,
+            _focus_lost: focus_lost,
             opts,
         };
         app.rescan(cx);
@@ -254,7 +265,12 @@ impl RevryApp {
     }
 
     /// Show the settings page at `category`.
-    pub fn open_settings(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_settings(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.screen == Screen::Wizard {
             return;
         }
@@ -294,7 +310,7 @@ impl RevryApp {
     fn on_setup(&mut self, ev: SetupEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SetupEvent::Saved { config, finish } => {
-                self.apply_config(config, finish, cx);
+                self.apply_config(*config, finish, cx);
                 if finish {
                     self.setup = None;
                     self._setup_events = None;
@@ -1028,7 +1044,11 @@ fn thumb_box(thumb: Option<Result<PathBuf, String>>, look: &Look) -> impl IntoEl
 impl RevryApp {
     /// Run `f` on the stage only while the library screen shows, so keys
     /// do not change a clip that is hidden behind Settings.
-    fn on_stage(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Stage, &mut Context<Stage>)) {
+    fn on_stage(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Stage, &mut Context<Stage>),
+    ) {
         if self.screen == Screen::Main {
             self.stage.update(cx, f);
         }
@@ -1050,7 +1070,12 @@ impl RevryApp {
         }
     }
 
-    fn render_main(&mut self, look: &Look, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(
+        &mut self,
+        look: &Look,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
             .size_full()
             .items_start()
@@ -1085,9 +1110,11 @@ impl Render for RevryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = *Look::global(cx);
         let body = match (&self.screen, &self.setup) {
-            (Screen::Wizard | Screen::Settings, Some(setup)) => {
-                reveal(div().size_full().child(setup.clone()), ("setup-screen", self.screen as usize), cx)
-            }
+            (Screen::Wizard | Screen::Settings, Some(setup)) => reveal(
+                div().size_full().child(setup.clone()),
+                ("setup-screen", self.screen as usize),
+                cx,
+            ),
             _ => self.render_main(&look, window, cx),
         };
         div()
@@ -1113,10 +1140,12 @@ impl Render for RevryApp {
             .on_action(cx.listener(|this, _: &SetOut, _, cx| {
                 this.on_stage(cx, |s, cx| s.mark_out(cx));
             }))
-            .on_action(cx.listener(|this, _: &SaveClip, _, cx| match (this.screen, &this.setup) {
-                (Screen::Settings, Some(setup)) => setup.update(cx, |s, cx| s.save(false, cx)),
-                _ => this.on_stage(cx, |s, cx| s.save(cx)),
-            }))
+            .on_action(cx.listener(
+                |this, _: &SaveClip, _, cx| match (this.screen, &this.setup) {
+                    (Screen::Settings, Some(setup)) => setup.update(cx, |s, cx| s.save(false, cx)),
+                    _ => this.on_stage(cx, |s, cx| s.save(cx)),
+                },
+            ))
             .on_action(cx.listener(|this, _: &OpenShrink, _, cx| {
                 this.on_stage(cx, |s, cx| s.open_shrink(cx));
             }))

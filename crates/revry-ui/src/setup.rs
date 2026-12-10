@@ -19,7 +19,13 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Self; 5] = [Self::Capture, Self::Audio, Self::Gpu, Self::Keys, Self::Cloud];
+    pub const ALL: [Self; 5] = [
+        Self::Capture,
+        Self::Audio,
+        Self::Gpu,
+        Self::Keys,
+        Self::Cloud,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -468,8 +474,7 @@ mod tests {
         assert_eq!(Step::Cloud.next(), None);
         assert!(Step::Cloud.is_last());
         assert_eq!(Step::Cloud.prev(), Some(Step::Keys));
-        let walked: Vec<Step> =
-            std::iter::successors(Some(Step::Capture), |s| s.next()).collect();
+        let walked: Vec<Step> = std::iter::successors(Some(Step::Capture), |s| s.next()).collect();
         assert_eq!(walked, Step::ALL);
     }
 
@@ -564,7 +569,10 @@ mod tests {
         assert!(hotkey_text(alt, "tab").is_err());
         assert_eq!(hotkey_text(alt, "printscreen").unwrap(), "Alt+Print");
         assert_eq!(parse_hotkey("Alt+F10").unwrap(), ["Alt", "F10"]);
-        assert_eq!(parse_hotkey("ctrl+shift+s").unwrap(), ["Ctrl", "Shift", "S"]);
+        assert_eq!(
+            parse_hotkey("ctrl+shift+s").unwrap(),
+            ["Ctrl", "Shift", "S"]
+        );
         assert!(parse_hotkey("Hyper+F1").is_err());
         assert!(parse_hotkey("Alt+").is_err());
     }

@@ -150,7 +150,11 @@ impl Stage {
         match result {
             Ok(()) => self.show_snack(
                 false,
-                format!("Uploaded to {}: {}/{name}", remote.label, cloud::UPLOAD_FOLDER),
+                format!(
+                    "Uploaded to {}: {}/{name}",
+                    remote.label,
+                    cloud::UPLOAD_FOLDER
+                ),
                 cx,
             ),
             Err(revry_cloud::CloudError::Cancelled) => self.show_snack(
@@ -160,7 +164,11 @@ impl Stage {
             ),
             Err(e) => self.show_snack(
                 true,
-                format!("Upload to {} failed. {}", remote.label, cloud::error_text(&e)),
+                format!(
+                    "Upload to {} failed. {}",
+                    remote.label,
+                    cloud::error_text(&e)
+                ),
                 cx,
             ),
         }

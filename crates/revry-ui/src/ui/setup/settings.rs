@@ -10,8 +10,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div,
 };
 use revry_audio::RoutingRules;
 use revry_core::profile::Vendor;
@@ -26,7 +26,7 @@ use crate::ui::widgets::{Segment, error_line, field_row, note, recommended_butto
 const AV1_GENERATIONS: [&str; 3] = ["ada", "rdna3", "rdna4"];
 
 fn seconds_label(s: u32) -> String {
-    if s >= 60 && s % 60 == 0 {
+    if s >= 60 && s.is_multiple_of(60) {
         format!("{} min", s / 60)
     } else {
         format!("{s} s")
@@ -36,7 +36,9 @@ fn seconds_label(s: u32) -> String {
 impl Setup {
     fn category_lead(category: Category) -> &'static str {
         match category {
-            Category::Recording => "How the replay buffer encodes. The GPU profile sets the defaults.",
+            Category::Recording => {
+                "How the replay buffer encodes. The GPU profile sets the defaults."
+            }
             Category::Capture => "What Revry keeps in the replay buffer, and when.",
             Category::Audio => "How app sound splits into the tracks of a clip.",
             Category::Saving => "Where clips go, their format, and how you save one.",
@@ -57,7 +59,12 @@ impl Setup {
             "buffer",
             BUFFER_CHOICES
                 .iter()
-                .map(|s| Segment::new(seconds_label(*s), format!("Keep the last {}", seconds_label(*s))))
+                .map(|s| {
+                    Segment::new(
+                        seconds_label(*s),
+                        format!("Keep the last {}", seconds_label(*s)),
+                    )
+                })
                 .collect(),
             BUFFER_CHOICES.iter().position(|s| *s == buffer),
             size::SEGMENT_WIDE_W,
@@ -81,7 +88,9 @@ impl Setup {
             look,
             move |ix, _, cx| {
                 let f = FPS_CHOICES[ix];
-                entity.update(cx, |this, cx| this.edit(cx, |c| c.encode.fps = (f != base_fps).then_some(f)));
+                entity.update(cx, |this, cx| {
+                    this.edit(cx, |c| c.encode.fps = (f != base_fps).then_some(f))
+                });
             },
         );
         let entity = cx.entity();
@@ -197,18 +206,23 @@ impl Setup {
                 .iter()
                 .map(|(v, l)| {
                     Segment::new(*l, format!("Encode with {l}")).disabled_because(
-                        (*v == "av1" && no_av1)
-                            .then_some("This GPU has no AV1 encoder; Revry would fall back to HEVC"),
+                        (*v == "av1" && no_av1).then_some(
+                            "This GPU has no AV1 encoder; Revry would fall back to HEVC",
+                        ),
                     )
                 })
                 .collect(),
-            setup::CODECS.iter().position(|(v, _)| v.eq_ignore_ascii_case(&codec)),
+            setup::CODECS
+                .iter()
+                .position(|(v, _)| v.eq_ignore_ascii_case(&codec)),
             size::SEGMENT_WIDE_W,
             look,
             move |ix, _, cx| {
                 let v = setup::CODECS[ix].0.to_string();
                 let keep = profile_codec.as_deref() == Some(v.as_str());
-                entity.update(cx, |this, cx| this.edit(cx, |c| c.encode.codec = (!keep).then_some(v)));
+                entity.update(cx, |this, cx| {
+                    this.edit(cx, |c| c.encode.codec = (!keep).then_some(v))
+                });
             },
         );
         let entity = cx.entity();
@@ -220,7 +234,9 @@ impl Setup {
                 Segment::new("VBR", "Variable bitrate around a target"),
                 Segment::new("CBR", "Constant bitrate: steady size"),
             ],
-            setup::RATE_CONTROLS.iter().position(|(v, _)| v.eq_ignore_ascii_case(&rc)),
+            setup::RATE_CONTROLS
+                .iter()
+                .position(|(v, _)| v.eq_ignore_ascii_case(&rc)),
             size::SEGMENT_W,
             look,
             move |ix, _, cx| {
@@ -257,14 +273,21 @@ impl Setup {
             move |ix, _, cx| {
                 let v = setup::NVENC_PRESETS[ix].to_string();
                 let keep = profile_preset.as_deref() == Some(v.as_str());
-                entity.update(cx, |this, cx| this.edit(cx, |c| c.encode.preset = (!keep).then_some(v)));
+                entity.update(cx, |this, cx| {
+                    this.edit(cx, |c| c.encode.preset = (!keep).then_some(v))
+                });
             },
         );
         let profile_value = |v: Option<u32>| v.map_or("no value".to_string(), |v| v.to_string());
         let r = profile.as_ref();
         vec![
-            field_row("Codec", Some("HEVC is the safe default.".into()), codec_control, look)
-                .into_any_element(),
+            field_row(
+                "Codec",
+                Some("HEVC is the safe default.".into()),
+                codec_control,
+                look,
+            )
+            .into_any_element(),
             field_row("Rate control", None, rc_control, look).into_any_element(),
             self.num_row(
                 Num::Quality,
@@ -285,7 +308,8 @@ impl Setup {
                     "VBR and CBR only. Profile: {}.",
                     profile_value(r.and_then(|r| r.average_bitrate).filter(|b| *b > 0))
                 ),
-                rc.eq_ignore_ascii_case("cqp").then_some("CQP does not use it."),
+                rc.eq_ignore_ascii_case("cqp")
+                    .then_some("CQP does not use it."),
                 look,
             ),
             field_row(
@@ -347,10 +371,20 @@ impl Setup {
             )
             .into_any_element(),
             field_row("Comms", Some("Track 2".into()), list(&rules.comms), look).into_any_element(),
-            field_row("Mic", Some("Track 3".into()), note("Your default microphone.", look), look)
-                .into_any_element(),
-            field_row("Background", Some("Track 4".into()), list(&rules.background), look)
-                .into_any_element(),
+            field_row(
+                "Mic",
+                Some("Track 3".into()),
+                note("Your default microphone.", look),
+                look,
+            )
+            .into_any_element(),
+            field_row(
+                "Background",
+                Some("Track 4".into()),
+                list(&rules.background),
+                look,
+            )
+            .into_any_element(),
             note(
                 "These are the built-in routing rules. Turn Split tracks off to put every app \
                  into Game.",
@@ -412,7 +446,9 @@ impl Setup {
             size::THEME_W,
             look,
             move |ix, _, cx| {
-                entity.update(cx, |_, cx| cx.emit(SetupEvent::Look(Some(ThemeName::ALL[ix]), None)));
+                entity.update(cx, |_, cx| {
+                    cx.emit(SetupEvent::Look(Some(ThemeName::ALL[ix]), None))
+                });
             },
         );
         let entity = cx.entity();
@@ -426,7 +462,9 @@ impl Setup {
             size::PRESET_W,
             look,
             move |ix, _, cx| {
-                entity.update(cx, |_, cx| cx.emit(SetupEvent::Look(None, Some(TypePreset::ALL[ix]))));
+                entity.update(cx, |_, cx| {
+                    cx.emit(SetupEvent::Look(None, Some(TypePreset::ALL[ix])))
+                });
             },
         );
         vec![
@@ -509,9 +547,9 @@ impl Setup {
                     } else {
                         look.c(|p| p.text_muted)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_mode(Mode::Settings(c), cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_mode(Mode::Settings(c), cx)),
+                    )
             }))
             .child(div().flex_1())
             .child(
@@ -558,7 +596,10 @@ impl Setup {
             }
         };
         let (rows, advanced): (Vec<AnyElement>, Vec<AnyElement>) = match category {
-            Category::Recording => (self.recording_rows(look, cx), self.recording_advanced(look, cx)),
+            Category::Recording => (
+                self.recording_rows(look, cx),
+                self.recording_advanced(look, cx),
+            ),
             Category::Capture => (self.capture_rows(false, look, cx), Vec::new()),
             Category::Audio => (self.audio_rows(look, cx), self.audio_advanced(look)),
             Category::Saving => {

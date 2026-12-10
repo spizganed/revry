@@ -330,7 +330,9 @@ impl CloudPanel {
                         .h(size::LANE)
                         .px(space::MD)
                         .gap(space::MD)
-                        .when(ix > 0, |el| el.border_t_1().border_color(look.c(|p| p.border)))
+                        .when(ix > 0, |el| {
+                            el.border_t_1().border_color(look.c(|p| p.border))
+                        })
                         .child(
                             div()
                                 .text_size(text::BODY)
@@ -353,7 +355,10 @@ impl CloudPanel {
                                 .ghost()
                                 .label("Disconnect")
                                 .tooltip(if busy {
-                                    format!("Disconnect {}. Wait for the running step.", remote.label)
+                                    format!(
+                                        "Disconnect {}. Wait for the running step.",
+                                        remote.label
+                                    )
                                 } else {
                                     format!("Disconnect {} and forget its sign-in", remote.label)
                                 })
@@ -385,10 +390,19 @@ impl CloudPanel {
                         .disabled_because(busy_reason)
                 })
                 .collect();
-            let selected = range.contains(&self.provider).then(|| self.provider - start);
-            segmented(id, segments, selected, size::PROVIDER_W, look, move |ix, _, cx| {
-                entity.update(cx, |this, cx| this.pick(start + ix, cx));
-            })
+            let selected = range
+                .contains(&self.provider)
+                .then(|| self.provider - start);
+            segmented(
+                id,
+                segments,
+                selected,
+                size::PROVIDER_W,
+                look,
+                move |ix, _, cx| {
+                    entity.update(cx, |this, cx| this.pick(start + ix, cx));
+                },
+            )
         };
         let pickers = v_flex()
             .gap(space::SM)
@@ -483,48 +497,50 @@ impl CloudPanel {
         };
         let action_tip: SharedString = match (provider, busy) {
             (_, true) => "Wait for the running step".into(),
-            (Provider::OAuth(p), false) => format!("Sign in to {} in your browser", p.label()).into(),
+            (Provider::OAuth(p), false) => {
+                format!("Sign in to {} in your browser", p.label()).into()
+            }
             (Provider::Nas(k), false) => {
                 format!("Save the {} server and test the connection", k.label()).into()
             }
         };
-        let status: Option<AnyElement> = match &self.job {
-            Some(job) => Some(match (&job.kind, provider) {
-                (JobKind::Connect, Provider::OAuth(_)) => v_flex()
-                    .gap(space::XS)
-                    .child(busy_line(
-                        "connect-busy",
-                        job.since,
-                        format!(
-                            "Finish the sign-in to {} in your browser. Revry waits up to 5 minutes.",
-                            job.label
-                        ),
-                        look,
-                    ))
-                    .when_some(job.url.clone(), |el, url| {
-                        el.child(
-                            Button::new("open-signin")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::ExternalLink)
-                                .label("Open the sign-in page again")
-                                .tooltip(url.clone())
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                    })
-                    .into_any_element(),
-                (JobKind::Connect, Provider::Nas(_)) => busy_line(
+        let status: Option<AnyElement> = self.job.as_ref().map(|job| match (&job.kind, provider) {
+            (JobKind::Connect, Provider::OAuth(_)) => v_flex()
+                .gap(space::XS)
+                .child(busy_line(
                     "connect-busy",
                     job.since,
-                    format!("Testing the connection to {}", job.label),
+                    format!(
+                        "Finish the sign-in to {} in your browser. Revry waits up to 5 minutes.",
+                        job.label
+                    ),
                     look,
-                ),
-                (JobKind::Disconnect, _) => {
-                    busy_line("connect-busy", job.since, format!("Disconnecting {}", job.label), look)
-                }
-            }),
-            None => None,
-        };
+                ))
+                .when_some(job.url.clone(), |el, url| {
+                    el.child(
+                        Button::new("open-signin")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::ExternalLink)
+                            .label("Open the sign-in page again")
+                            .tooltip(url.clone())
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                })
+                .into_any_element(),
+            (JobKind::Connect, Provider::Nas(_)) => busy_line(
+                "connect-busy",
+                job.since,
+                format!("Testing the connection to {}", job.label),
+                look,
+            ),
+            (JobKind::Disconnect, _) => busy_line(
+                "connect-busy",
+                job.since,
+                format!("Disconnecting {}", job.label),
+                look,
+            ),
+        });
         v_flex()
             .id("connect")
             .gap(space::MD)
@@ -542,7 +558,9 @@ impl CloudPanel {
                 ),
             )
             .children(status)
-            .when_some(self.error.clone(), |el, e| el.child(error_line("cloud-error", e, look)))
+            .when_some(self.error.clone(), |el, e| {
+                el.child(error_line("cloud-error", e, look))
+            })
             .when_some(self.done.clone(), |el, d| {
                 el.child(
                     div()

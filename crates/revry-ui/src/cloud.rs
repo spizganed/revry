@@ -271,7 +271,14 @@ mod tests {
         std::fs::write(&clip, b"x").unwrap();
         let mut seen = Vec::new();
         let never = AtomicBool::new(false);
-        upload(&paths, &clip, "revry_dropbox", &mut |p| seen.push(p.percent()), &never).unwrap();
+        upload(
+            &paths,
+            &clip,
+            "revry_dropbox",
+            &mut |p| seen.push(p.percent()),
+            &never,
+        )
+        .unwrap();
         assert_eq!(seen, [50, 100]);
 
         let bad = dir.path().join("fail.mkv");

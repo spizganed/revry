@@ -32,8 +32,8 @@ use gpui_kit::{
 };
 
 pub use deck::DeckTab;
-pub use upload::UploadRemotes;
 use jobs::{Job, Snack};
+pub use upload::UploadRemotes;
 
 use super::widgets::{key_hint, keycap, message};
 use crate::cloud::CloudPaths;
@@ -85,7 +85,10 @@ pub struct StageClip {
 /// selects the new clip if the stage still shows `source`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageEvent {
-    Created { path: PathBuf, source: PathBuf },
+    Created {
+        path: PathBuf,
+        source: PathBuf,
+    },
     /// "Connect a provider" in the Upload popover: open Settings, Cloud.
     OpenCloud,
 }

@@ -979,7 +979,10 @@ mod tests {
         let Response::Info(info) = d.handle_request(&Request::Info) else {
             panic!("no info");
         };
-        assert_eq!((info.gpu, info.vendor, info.profile_error), (None, None, None));
+        assert_eq!(
+            (info.gpu, info.vendor, info.profile_error),
+            (None, None, None)
+        );
         assert_eq!(info.recommended, Some(dev_profile(fps)));
         let active = info.active.unwrap().recommended;
         assert_eq!((active.cqp_value, active.fps), (Some(19), 24));

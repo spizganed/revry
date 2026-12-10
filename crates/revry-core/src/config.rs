@@ -237,9 +237,7 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(ConfigError::Io(path.into(), e)),
         };
-        let mut doc: DocumentMut = old
-            .parse()
-            .map_err(|e| ConfigError::Edit(path.into(), e))?;
+        let mut doc: DocumentMut = old.parse().map_err(|e| ConfigError::Edit(path.into(), e))?;
         let new_text = toml::to_string(self).map_err(|e| write_err(io::Error::other(e)))?;
         let new: DocumentMut = new_text
             .parse()
@@ -629,7 +627,10 @@ mod tests {
         std::fs::write(&path, "[encode]\nfps = 30\nmystery = 1\n").unwrap();
         Config::default().save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("mystery = 1") && !text.contains("fps"), "{text}");
+        assert!(
+            text.contains("mystery = 1") && !text.contains("fps"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -639,7 +640,10 @@ mod tests {
         std::fs::write(&path, "save_dir = [oops\n").unwrap();
         let err = Config::default().save(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Edit(..)), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "save_dir = [oops\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "save_dir = [oops\n"
+        );
     }
 
     #[test]
@@ -660,7 +664,10 @@ mod tests {
         };
         assert!(!o.is_empty());
         o.apply(&mut rec);
-        assert_eq!((rec.cqp_value, rec.fps, rec.target_quality), (Some(18), 30, None));
+        assert_eq!(
+            (rec.cqp_value, rec.fps, rec.target_quality),
+            (Some(18), 30, None)
+        );
         let o = EncodeOverrides {
             rate_control: Some("vbr".into()),
             quality: Some(20),
