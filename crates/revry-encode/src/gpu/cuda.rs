@@ -170,28 +170,6 @@ impl CudaImporter {
             // registration first.
             self.unregister()?;
         }
-        {
-            let mut gl = self.gl.current()?;
-            let (texture, new) = gl.target(w, h)?;
-            if new || self.resource.is_null() {
-                with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
-                    // SAFETY: the GL context is current (`gl`), and
-                    // `texture` is a complete RGBA8 2D texture.
-                    check(
-                        unsafe {
-                            (self.cuda.gl_register_image)(
-                                &mut self.resource,
-                                texture,
-                                GL_TEXTURE_2D,
-                                CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY,
-                            )
-                        },
-                        "cuGraphicsGLRegisterImage",
-                    )
-                })?;
-            }
-            gl.blit(buf)?;
-        }
         if !matches!(&self.frames, Some((_, fw, fh)) if (*fw, *fh) == (w, h)) {
             let frames = hw_frames(
                 &self.device,
@@ -205,6 +183,28 @@ impl CudaImporter {
             self.frames = Some((frames, w, h));
         }
         let mut out = hw_frame(&self.frames.as_ref().expect("frames are set").0)?;
+        // CUDA maps a GL resource only while its GL context is current, so
+        // the guard lives until the unmap.
+        let mut gl = self.gl.current()?;
+        let (texture, new) = gl.target(w, h)?;
+        if new || self.resource.is_null() {
+            with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
+                // SAFETY: the GL context is current (`gl`), and
+                // `texture` is a complete RGBA8 2D texture.
+                check(
+                    unsafe {
+                        (self.cuda.gl_register_image)(
+                            &mut self.resource,
+                            texture,
+                            GL_TEXTURE_2D,
+                            CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY,
+                        )
+                    },
+                    "cuGraphicsGLRegisterImage",
+                )
+            })?;
+        }
+        gl.blit(buf)?;
         with_cuda_ctx(&self.cuda, self.cuda_ctx, || {
             // SAFETY: the resource is registered with the current context.
             // Map waits for the GL blit. The array is valid until unmap.
@@ -249,6 +249,7 @@ impl CudaImporter {
                 check(r, "CUDA copy")
             }
         })?;
+        drop(gl);
         Ok(out)
     }
 }
