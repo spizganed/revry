@@ -52,6 +52,9 @@ pub struct StatusInfo {
     pub retained_seconds: u32,
     /// Video frames dropped because the encoder was late, since start.
     pub drops: u64,
+    /// How to bind the save key by hand, when no backend could bind it.
+    /// `None` while a backend still binds and when a key is bound.
+    pub hotkey_hint: Option<String>,
 }
 
 /// Which hotkey backend runs.
@@ -73,6 +76,9 @@ pub struct HotkeyInfo {
     /// `trigger_description`, else the config key such as `Alt+F10`).
     /// `None` until a backend binds.
     pub trigger: Option<String>,
+    /// How to bind the key by hand. `None` while a backend still binds
+    /// and when a key is bound.
+    pub hint: Option<String>,
 }
 
 /// What `Request::Info` reports.
@@ -242,6 +248,7 @@ mod tests {
             buffer_seconds: 30,
             retained_seconds: 12,
             drops: 7,
+            hotkey_hint: Some("Bind revry clip".into()),
         });
         buf.clear();
         write_frame(&mut buf, &resp).unwrap();
@@ -256,6 +263,7 @@ mod tests {
             hotkey: HotkeyInfo {
                 backend: HotkeyBackend::Portal,
                 trigger: Some("Alt+F10".into()),
+                hint: None,
             },
         });
         buf.clear();

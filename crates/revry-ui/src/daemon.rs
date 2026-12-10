@@ -74,7 +74,7 @@ impl DaemonState {
             hint: hint.map(str::to_string),
             action,
         };
-        match self {
+        let mut footer = match self {
             Self::Unknown => view(Tone::Busy, "Connecting to the daemon", None, None),
             Self::NotRunning => view(
                 Tone::Error,
@@ -113,7 +113,17 @@ impl DaemonState {
                 Some("The buffer starts when capture starts."),
                 None,
             ),
+        };
+        if let Self::Running(s) = self
+            && let Some(key_hint) = &s.hotkey_hint
+        {
+            let key = format!("Save key not bound. {key_hint}");
+            footer.hint = Some(match footer.hint.take() {
+                Some(own) => format!("{own} {key}"),
+                None => key,
+            });
         }
+        footer
     }
 }
 
@@ -224,6 +234,15 @@ mod tests {
     use super::*;
 
     fn status(buffering: bool, paused: bool, halted: bool) -> DaemonState {
+        status_with(buffering, paused, halted, None)
+    }
+
+    fn status_with(
+        buffering: bool,
+        paused: bool,
+        halted: bool,
+        hotkey_hint: Option<&str>,
+    ) -> DaemonState {
         DaemonState::Running(StatusInfo {
             buffering,
             paused,
@@ -231,6 +250,7 @@ mod tests {
             buffer_seconds: 60,
             retained_seconds: 0,
             drops: 0,
+            hotkey_hint: hotkey_hint.map(str::to_string),
         })
     }
 
@@ -248,6 +268,25 @@ mod tests {
         assert_eq!(down.text, "Daemon not running");
         assert_eq!(down.action, Some(FooterAction::StartDaemon));
         assert_eq!(status(false, false, false).footer().tone, Tone::Quiet);
+    }
+
+    #[test]
+    fn footer_shows_the_unbound_save_key() {
+        let hint = Some("Bind revry clip in your desktop's shortcut settings");
+        let rec = status_with(true, false, false, hint).footer();
+        assert_eq!(rec.text, "REC 60s");
+        assert_eq!(
+            rec.hint.as_deref(),
+            Some("Save key not bound. Bind revry clip in your desktop's shortcut settings")
+        );
+        let paused = status_with(false, true, false, hint).footer();
+        assert!(
+            paused
+                .hint
+                .unwrap()
+                .starts_with("The replay buffer is off. Save key not bound.")
+        );
+        assert_eq!(status(true, false, false).footer().hint, None);
     }
 
     #[test]
@@ -310,6 +349,7 @@ mod tests {
                 buffer_seconds: 42,
                 retained_seconds: 0,
                 drops: 0,
+                hotkey_hint: None,
             };
             ipc::write_frame(&mut s, &Response::Status(info)).unwrap();
         });

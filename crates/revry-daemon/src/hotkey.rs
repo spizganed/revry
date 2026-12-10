@@ -21,7 +21,86 @@ use revry_core::ipc::{HotkeyBackend, HotkeyInfo};
 pub type SharedInfo = Arc<Mutex<HotkeyInfo>>;
 
 fn set_info(info: &SharedInfo, backend: HotkeyBackend, trigger: Option<String>) {
-    *info.lock().unwrap_or_else(|e| e.into_inner()) = HotkeyInfo { backend, trigger };
+    *info.lock().unwrap_or_else(|e| e.into_inner()) = HotkeyInfo {
+        backend,
+        trigger,
+        hint: None,
+    };
+}
+
+#[cfg(target_os = "linux")]
+/// Mark the save key as not bound and tell the user how to bind it.
+/// `backend` is the one that runs without a key (`None`: no backend).
+fn set_unbound(info: &SharedInfo, backend: HotkeyBackend, hotkey: &Hotkey) {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let hint = bind_hint(&desktop, hotkey, portal_app_id());
+    *info.lock().unwrap_or_else(|e| e.into_inner()) = HotkeyInfo {
+        backend,
+        trigger: None,
+        hint: Some(hint),
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn portal_app_id() -> &'static str {
+    revry_capture::wayland::portal_app_id()
+}
+
+/// How the user binds the save key by hand on this desktop.
+/// `desktop` is `XDG_CURRENT_DESKTOP`; `app_id` is the portal app id
+/// (empty: the default).
+pub fn bind_hint(desktop: &str, hotkey: &Hotkey, app_id: &str) -> String {
+    let lower = desktop.to_ascii_lowercase();
+    let is = |name: &str| lower.split(':').any(|d| d == name);
+    if is("sway") {
+        let m = &hotkey.mods;
+        let mut keys: Vec<&str> = Vec::new();
+        for (on, name) in [
+            (m.ctrl, "Ctrl"),
+            (m.alt, "Alt"),
+            (m.shift, "Shift"),
+            (m.logo, "Mod4"),
+        ] {
+            if on {
+                keys.push(name);
+            }
+        }
+        let key = match hotkey.key.as_str() {
+            "Space" => "space".to_string(),
+            k if k.len() == 1 => k.to_ascii_lowercase(),
+            k => k.to_string(),
+        };
+        keys.push(&key);
+        format!(
+            "Add to the sway config: bindsym {} exec revry clip",
+            keys.join("+")
+        )
+    } else if is("hyprland") {
+        let m = &hotkey.mods;
+        let mods: Vec<&str> = [
+            (m.ctrl, "CTRL"),
+            (m.alt, "ALT"),
+            (m.shift, "SHIFT"),
+            (m.logo, "SUPER"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        let id = if app_id.is_empty() {
+            "dev.revry.Revry"
+        } else {
+            app_id
+        };
+        format!(
+            "Add to hyprland.conf: bind = {}, {}, global, {id}:save-clip",
+            mods.join(" "),
+            hotkey.key
+        )
+    } else if is("gnome") {
+        "Install gnome-control-center, or bind revry clip in Settings > Keyboard".into()
+    } else {
+        "Bind revry clip in your desktop's shortcut settings".into()
+    }
 }
 
 /// The callback a backend calls on a key press.
@@ -226,6 +305,7 @@ pub fn start(spec: &str, evdev: bool, trigger: Trigger, info: SharedInfo) {
             x11::spawn(hotkey, trigger, info, fallback);
         } else {
             log::info!("hotkey: no Wayland or X11 session; {FALLBACK_HINT}");
+            set_unbound(&info, HotkeyBackend::None, &hotkey);
             fallback();
         }
     }
@@ -242,7 +322,7 @@ mod portal {
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
     use futures_util::StreamExt;
 
-    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info, set_unbound};
     use revry_core::ipc::HotkeyBackend;
 
     pub fn spawn(hotkey: Hotkey, trigger: Trigger, info: SharedInfo, fallback: Fallback) {
@@ -255,12 +335,13 @@ mod portal {
                     Ok(rt) => rt,
                     Err(e) => {
                         log::warn!("hotkey portal: runtime: {e}; {FALLBACK_HINT}");
+                        set_unbound(&info, HotkeyBackend::None, &hotkey);
                         fallback();
                         return;
                     }
                 };
                 let result = rt.block_on(run(&hotkey, &trigger, &info));
-                set_info(&info, HotkeyBackend::None, None);
+                set_unbound(&info, HotkeyBackend::None, &hotkey);
                 match result {
                     Err(e) => {
                         log::warn!("hotkey portal: GlobalShortcuts failed: {e}; {FALLBACK_HINT}");
@@ -272,6 +353,11 @@ mod portal {
         if let Err(e) = r {
             log::warn!("hotkey portal: thread: {e}");
         }
+    }
+
+    pub(super) fn portal_bound_trigger(desc: &str) -> Option<String> {
+        let trimmed = desc.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     async fn run(hotkey: &Hotkey, trigger: &Trigger, info: &SharedInfo) -> ashpd::Result<()> {
@@ -287,16 +373,19 @@ mod portal {
             .await?
             .response()?;
         for s in bound.shortcuts() {
-            log::info!(
-                "hotkey portal: {} bound to {}",
-                s.id(),
-                s.trigger_description()
-            );
             if s.id() == "save-clip" {
-                set_info(
-                    info,
-                    HotkeyBackend::Portal,
-                    Some(s.trigger_description().to_string()),
+                if let Some(t) = portal_bound_trigger(s.trigger_description()) {
+                    log::info!("hotkey portal: {} bound to {t}", s.id());
+                    set_info(info, HotkeyBackend::Portal, Some(t));
+                } else {
+                    log::warn!("hotkey portal: {} has no trigger", s.id());
+                    set_unbound(info, HotkeyBackend::Portal, hotkey);
+                }
+            } else {
+                log::info!(
+                    "hotkey portal: {} bound to {}",
+                    s.id(),
+                    s.trigger_description()
                 );
             }
         }
@@ -317,7 +406,7 @@ mod x11 {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 
-    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info, set_unbound};
     use revry_core::ipc::HotkeyBackend;
 
     /// Turns the key events into one trigger for each physical press.
@@ -345,7 +434,7 @@ mod x11 {
                 if let Err(e) = run(&hotkey, &trigger, &info) {
                     log::warn!("hotkey x11: {e}; {FALLBACK_HINT}");
                 }
-                set_info(&info, HotkeyBackend::None, None);
+                set_unbound(&info, HotkeyBackend::None, &hotkey);
                 fallback();
             });
         if let Err(e) = r {
@@ -570,5 +659,44 @@ mod tests {
         assert!(Hotkey::parse("Hyper+F1").is_err());
         assert!(Hotkey::parse("Alt+F25").is_err());
         assert!(Hotkey::parse("Alt+Banana").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_portal_trigger_is_treated_as_unbound() {
+        assert_eq!(portal::portal_bound_trigger(""), None);
+        assert_eq!(portal::portal_bound_trigger("   "), None);
+        assert_eq!(
+            portal::portal_bound_trigger("Alt+F10").as_deref(),
+            Some("Alt+F10")
+        );
+    }
+
+    #[test]
+    fn hint_for_each_desktop() {
+        let k = Hotkey::parse("Ctrl+Alt+S").unwrap();
+        assert_eq!(
+            bind_hint("sway", &k, ""),
+            "Add to the sway config: bindsym Ctrl+Alt+s exec revry clip"
+        );
+        let super_f = Hotkey::parse("Super+F10").unwrap();
+        assert_eq!(
+            bind_hint("sway", &super_f, ""),
+            "Add to the sway config: bindsym Mod4+F10 exec revry clip"
+        );
+        assert_eq!(
+            bind_hint("Hyprland", &Hotkey::parse("Alt+F10").unwrap(), ""),
+            "Add to hyprland.conf: bind = ALT, F10, global, dev.revry.Revry:save-clip"
+        );
+        assert_eq!(
+            bind_hint("Hyprland", &Hotkey::parse("Ctrl+Shift+F9").unwrap(), "x.Y"),
+            "Add to hyprland.conf: bind = CTRL SHIFT, F9, global, x.Y:save-clip"
+        );
+        let want = "Install gnome-control-center, or bind revry clip in Settings > Keyboard";
+        assert_eq!(bind_hint("GNOME", &k, ""), want);
+        assert_eq!(bind_hint("ubuntu:GNOME", &k, ""), want);
+        let other = "Bind revry clip in your desktop's shortcut settings";
+        assert_eq!(bind_hint("KDE", &k, ""), other);
+        assert_eq!(bind_hint("", &k, ""), other);
     }
 }

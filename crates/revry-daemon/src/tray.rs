@@ -193,6 +193,7 @@ mod tests {
             buffer_seconds: 42,
             retained_seconds: 0,
             drops: 0,
+            hotkey_hint: None,
         };
         assert_eq!(status_line(&s), "Buffering: 42 s in buffer");
         s.drops = 3;

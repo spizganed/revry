@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -30,6 +30,7 @@ use crate::formats::{DmaBufFormats, Renegotiation, Step};
 use crate::frame::{BufferHold, CapturedFrame, FrameData, monotonic_ns, packed_bytes_per_pixel};
 use crate::pacer::FramePacer;
 use crate::pw_params;
+use crate::syncobj::SyncTimelineDevice;
 use crate::token;
 use crate::{Cancel, CaptureError, ErrorSlot, report_error};
 
@@ -51,6 +52,11 @@ const APP_ID: &str = "dev.revry.Revry";
 /// The app ID that the portal knows this process by. Set by the first
 /// [`portal_runtime`] call.
 static PORTAL_APP_ID: OnceLock<String> = OnceLock::new();
+
+/// Returns the app ID registered with the portal, or `""` if unregistered.
+pub fn portal_app_id() -> &'static str {
+    PORTAL_APP_ID.get().map_or("", String::as_str)
+}
 
 /// Returns the tokio runtime for all portal calls in the process.
 ///
@@ -453,6 +459,11 @@ fn capture_thread(
 /// number, so a buffer that the stream removed is never queued.
 type LiveBuffers = Rc<RefCell<HashMap<usize, u64>>>;
 
+/// How long `on_process` waits for the producer to finish a frame (the
+/// acquire point of explicit sync). The producer signals it before it
+/// sends the buffer in all normal cases.
+const ACQUIRE_TIMEOUT_MS: u64 = 100;
+
 /// Per-stream state that the listener callbacks share.
 struct StreamState {
     info: VideoInfoRaw,
@@ -472,6 +483,9 @@ struct StreamState {
     diag: Arc<Mutex<Diagnostics>>,
     cmd: pw::channel::Sender<Cmd>,
     mainloop: pw::main_loop::MainLoopRc,
+    /// Signals and waits on the explicit sync timelines. `None`: no DRM
+    /// device with timeline syncobjs; the stream does not ask for sync.
+    syncobj: Option<SyncTimelineDevice>,
 }
 
 fn pods(bytes: &[Vec<u8>]) -> Vec<&Pod> {
@@ -506,6 +520,10 @@ fn run_stream(
         },
     )?;
 
+    let syncobj = SyncTimelineDevice::open();
+    if syncobj.is_none() {
+        log::info!("no DRM device with timeline syncobjs: no explicit sync for DMA-BUF");
+    }
     let failure = ErrorSlot::default();
     let live = LiveBuffers::default();
     let reneg = Rc::new(RefCell::new(Renegotiation::new(dmabuf.clone())));
@@ -523,6 +541,7 @@ fn run_stream(
         diag: diag.clone(),
         cmd: cmd_tx.clone(),
         mainloop: mainloop.clone(),
+        syncobj,
     };
 
     let listener = stream
@@ -691,10 +710,19 @@ fn on_param_changed(
         max.denom,
         st.pacer.fps()
     );
-    let bytes = [
-        pw_params::serialize(pw_params::buffers_param(has_modifier)),
-        pw_params::serialize(pw_params::meta_header_param()),
-    ];
+    // Mutter on NVIDIA gives DMA-BUF buffers only with explicit sync. The
+    // sync Buffers param comes first, so a producer that offers both uses
+    // it. Other producers take the plain DMA-BUF param.
+    let sync = has_modifier && st.syncobj.is_some();
+    let mut bytes = Vec::with_capacity(4);
+    if sync {
+        bytes.push(pw_params::serialize(
+            pw_params::buffers_param_sync_timeline(),
+        ));
+        bytes.push(pw_params::serialize(pw_params::meta_sync_timeline_param()));
+    }
+    bytes.push(pw_params::serialize(pw_params::buffers_param(has_modifier)));
+    bytes.push(pw_params::serialize(pw_params::meta_header_param()));
     if let Err(e) = stream.update_params(&mut pods(&bytes)) {
         log::error!("cannot set buffer params: {e}");
     }
@@ -710,16 +738,42 @@ fn dup_fd(raw: i64) -> Option<OwnedFd> {
     (new >= 0).then(|| unsafe { OwnedFd::from_raw_fd(new) })
 }
 
+/// The release point of a buffer with explicit sync. The producer reuses
+/// the buffer only after the point signals. The point signals on drop.
+struct ReleasePoint {
+    dev: SyncTimelineDevice,
+    timeline: OwnedFd,
+    point: u64,
+}
+
+impl Drop for ReleasePoint {
+    fn drop(&mut self) {
+        if let Err(e) = self.dev.signal(self.timeline.as_raw_fd(), self.point) {
+            log::warn!("cannot signal the release point of a buffer: errno {e}");
+        }
+    }
+}
+
 /// A dequeued buffer. It goes back to the stream on drop, unless `keep`
 /// takes it out.
 struct Dequeued<'a> {
     stream: &'a pw::stream::Stream,
     ptr: *mut pw::sys::pw_buffer,
+    release: Option<ReleasePoint>,
 }
 
 impl Dequeued<'_> {
-    /// The buffer data planes and the header PTS (0 if none).
-    fn datas_and_pts(&mut self) -> (&mut [Data], u64) {
+    /// The image planes, the header PTS (0 if none) and the acquire point
+    /// (timeline fd and point) of explicit sync.
+    ///
+    /// With `SPA_META_SyncTimeline`, the last two data blocks are the
+    /// acquire and the release timeline. They are not in the planes. The
+    /// buffer then holds its release point. `dev` is `None` when the
+    /// stream did not ask for explicit sync.
+    fn planes(
+        &mut self,
+        dev: Option<&SyncTimelineDevice>,
+    ) -> (&mut [Data], u64, Option<(i32, u64)>) {
         // SAFETY: `ptr` is a buffer of this stream that is not queued.
         // PipeWire keeps the `spa_buffer`, its data and its metadata valid
         // until the buffer goes back to the stream. `Data` is a
@@ -727,7 +781,7 @@ impl Dequeued<'_> {
         unsafe {
             let buf = (*self.ptr).buffer;
             if buf.is_null() {
-                return (&mut [], 0);
+                return (&mut [], 0, None);
             }
             let header = spa::sys::spa_buffer_find_meta_data(
                 buf,
@@ -741,24 +795,52 @@ impl Dequeued<'_> {
             };
             let n = (*buf).n_datas as usize;
             if n == 0 || (*buf).datas.is_null() {
-                return (&mut [], pts);
+                return (&mut [], pts, None);
             }
-            (
-                std::slice::from_raw_parts_mut((*buf).datas.cast::<Data>(), n),
-                pts,
-            )
+            let datas = std::slice::from_raw_parts_mut((*buf).datas.cast::<Data>(), n);
+            let timeline = spa::sys::spa_buffer_find_meta_data(
+                buf,
+                spa::sys::SPA_META_SyncTimeline,
+                std::mem::size_of::<spa::sys::spa_meta_sync_timeline>(),
+            ) as *const spa::sys::spa_meta_sync_timeline;
+            let Some(dev) = dev.filter(|_| !timeline.is_null() && n >= 3) else {
+                return (datas, pts, None);
+            };
+            let (planes, sync) = datas.split_at_mut(n - 2);
+            let acquire = (sync[0].as_raw().fd, (*timeline).acquire_point);
+            let release = (sync[1].as_raw().fd, (*timeline).release_point);
+            let is_syncobj = sync
+                .iter()
+                .all(|d| d.as_raw().type_ == spa::sys::SPA_DATA_SyncObj);
+            let Some(timeline) = dup_fd(release.0).filter(|_| is_syncobj) else {
+                // Without its timelines the buffer cannot be used.
+                return (&mut [], pts, None);
+            };
+            self.release = Some(ReleasePoint {
+                dev: dev.clone(),
+                timeline,
+                point: release.1,
+            });
+            let acquire_fd = i32::try_from(acquire.0).unwrap_or(-1);
+            (planes, pts, Some((acquire_fd, acquire.1)))
         }
     }
 
-    /// Keeps the buffer out of the stream. Returns its address.
-    fn keep(mut self) -> usize {
-        std::mem::replace(&mut self.ptr, std::ptr::null_mut()) as usize
+    /// Keeps the buffer out of the stream. Returns its address and its
+    /// release point.
+    fn keep(mut self) -> (usize, Option<ReleasePoint>) {
+        let release = self.release.take();
+        let ptr = std::mem::replace(&mut self.ptr, std::ptr::null_mut()) as usize;
+        (ptr, release)
     }
 }
 
 impl Drop for Dequeued<'_> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // Revry did not read the buffer: release it before the producer
+            // gets it back.
+            drop(self.release.take());
             // SAFETY: `ptr` came from `dequeue_raw_buffer` of this stream
             // and is not queued yet.
             unsafe { self.stream.queue_raw_buffer(self.ptr) };
@@ -771,10 +853,14 @@ struct Release {
     cmd: pw::channel::Sender<Cmd>,
     ptr: usize,
     id: u64,
+    /// Signals before the buffer goes back. The consumer drops the frame
+    /// only after its GPU copy is complete.
+    release: Option<ReleasePoint>,
 }
 
 impl Drop for Release {
     fn drop(&mut self) {
+        drop(self.release.take());
         // After the stream stops, the loop is gone and the send fails.
         // The stream then owns no buffers, so nothing is lost.
         let _ = self.cmd.send(Cmd::Release {
@@ -790,11 +876,17 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
     if ptr.is_null() {
         return;
     }
-    let mut buffer = Dequeued { stream, ptr };
+    let mut buffer = Dequeued {
+        stream,
+        ptr,
+        release: None,
+    };
+    // `planes` first: a buffer with explicit sync must signal its release
+    // point on every return path.
+    let (datas, header_pts, acquire) = buffer.planes(st.syncobj.as_ref());
     if !st.has_format {
         return;
     }
-    let (datas, header_pts) = buffer.datas_and_pts();
     let pts_ns = if header_pts > 0 {
         header_pts
     } else {
@@ -850,6 +942,15 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
             }
         }
         CapturePath::DmaBuf => {
+            // The producer may still render into the buffer: wait for the
+            // acquire point before the GPU import reads it.
+            if let (Some(dev), Some((fd, point))) = (&st.syncobj, acquire)
+                && let Err(e) = dev.wait(fd, point, ACQUIRE_TIMEOUT_MS)
+            {
+                log::debug!("DMA-BUF acquire point did not signal: errno {e}");
+                count_drop(&st.diag);
+                return;
+            }
             let mut fds = Vec::with_capacity(datas.len());
             let mut offsets = Vec::with_capacity(datas.len());
             let mut strides = Vec::with_capacity(datas.len());
@@ -868,10 +969,12 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
             };
             // The consumer reads the buffer on the GPU after this callback.
             // The frame holds the buffer until then.
+            let (ptr, release) = buffer.keep();
             let release = Release {
                 cmd: st.cmd.clone(),
-                ptr: buffer.keep(),
+                ptr,
                 id,
+                release,
             };
             FrameData::DmaBuf {
                 fds,

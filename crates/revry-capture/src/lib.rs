@@ -24,6 +24,8 @@ pub mod pacer;
 #[cfg(target_os = "linux")]
 pub mod pw_params;
 #[cfg(target_os = "linux")]
+mod syncobj;
+#[cfg(target_os = "linux")]
 pub mod token;
 #[cfg(target_os = "linux")]
 pub mod wayland;

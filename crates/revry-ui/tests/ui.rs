@@ -179,6 +179,7 @@ async fn daemon_states_change_the_footer(cx: &mut TestAppContext) {
         buffer_seconds: 60,
         retained_seconds: 0,
         drops: 0,
+        hotkey_hint: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| app.on_daemon(DaemonState::Running(info), cx));
@@ -456,6 +457,7 @@ async fn shrink_needs_the_daemon_and_opens_a_popover(cx: &mut TestAppContext) {
         buffer_seconds: 60,
         retained_seconds: 0,
         drops: 0,
+        hotkey_hint: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| app.on_daemon(DaemonState::Running(info), cx));

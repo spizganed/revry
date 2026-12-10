@@ -1367,10 +1367,12 @@ impl Setup {
                 Some(HotkeyInfo {
                     backend: HotkeyBackend::Portal,
                     trigger: Some(t),
+                    ..
                 }) => format!("Your desktop binds it as {t}.").into(),
                 Some(HotkeyInfo {
                     backend: HotkeyBackend::Evdev,
                     trigger: Some(t),
+                    ..
                 }) => format!("Revry reads it from the input devices as {t}.").into(),
                 Some(_) => "No backend bound the key. Bind `revry clip` in your compositor.".into(),
                 None => "The daemon asks your desktop for this key when it starts.".into(),

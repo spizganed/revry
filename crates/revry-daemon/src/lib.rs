@@ -570,6 +570,7 @@ impl Daemon {
                 .fresh_retained(Instant::now(), self.max_age())
                 .map_or(0, BufferHandle::seconds),
             drops: g.old_drops + g.pipeline.as_ref().map_or(0, Pipeline::drops),
+            hotkey_hint: lock(&self.hotkey).hint.clone(),
         }
     }
 

@@ -148,6 +148,34 @@ pub fn buffers_param(dmabuf: bool) -> Object {
     }
 }
 
+/// Buffers param for DMA-BUF buffers with explicit sync. The buffers then
+/// carry `SPA_META_SyncTimeline` and two `SPA_DATA_SyncObj` blocks after
+/// the planes: the acquire and the release timeline.
+pub fn buffers_param_sync_timeline() -> Object {
+    let mask: i32 = 1 << spa::sys::SPA_DATA_DmaBuf;
+    Object {
+        type_: SpaTypes::ObjectParamBuffers.as_raw(),
+        id: ParamType::Buffers.as_raw(),
+        properties: vec![
+            Property::new(
+                spa::sys::SPA_PARAM_BUFFERS_dataType,
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: mask,
+                        flags: vec![],
+                    },
+                ))),
+            ),
+            Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_metaType,
+                flags: PropertyFlags::MANDATORY,
+                value: Value::Int(1 << spa::sys::SPA_META_SyncTimeline),
+            },
+        ],
+    }
+}
+
 /// Meta param that asks for `spa_meta_header` (it carries the PTS).
 pub fn meta_header_param() -> Object {
     Object {
@@ -161,6 +189,25 @@ pub fn meta_header_param() -> Object {
             Property::new(
                 spa::sys::SPA_PARAM_META_size,
                 Value::Int(std::mem::size_of::<spa::sys::spa_meta_header>() as i32),
+            ),
+        ],
+    }
+}
+
+/// Meta param that asks for `spa_meta_sync_timeline` (the acquire and
+/// release points of explicit sync).
+pub fn meta_sync_timeline_param() -> Object {
+    Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: ParamType::Meta.as_raw(),
+        properties: vec![
+            Property::new(
+                spa::sys::SPA_PARAM_META_type,
+                Value::Id(Id(spa::sys::SPA_META_SyncTimeline)),
+            ),
+            Property::new(
+                spa::sys::SPA_PARAM_META_size,
+                Value::Int(std::mem::size_of::<spa::sys::spa_meta_sync_timeline>() as i32),
             ),
         ],
     }
@@ -286,6 +333,21 @@ mod tests {
         let b = roundtrip(&serialize(buffers_param(false)));
         assert_eq!(b.id, ParamType::Buffers.as_raw());
         let m = roundtrip(&serialize(meta_header_param()));
+        assert_eq!(m.id, ParamType::Meta.as_raw());
+    }
+
+    #[test]
+    fn explicit_sync_buffers_and_meta_serialize() {
+        let b = roundtrip(&serialize(buffers_param_sync_timeline()));
+        assert_eq!(b.id, ParamType::Buffers.as_raw());
+        let meta = b
+            .properties
+            .iter()
+            .find(|p| p.key == spa::sys::SPA_PARAM_BUFFERS_metaType)
+            .expect("metaType property");
+        assert!(meta.flags.contains(PropertyFlags::MANDATORY));
+        assert_eq!(meta.value, Value::Int(1 << spa::sys::SPA_META_SyncTimeline));
+        let m = roundtrip(&serialize(meta_sync_timeline_param()));
         assert_eq!(m.id, ParamType::Meta.as_raw());
     }
 }
