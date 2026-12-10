@@ -38,6 +38,16 @@ jobs:
         run: cargo install --locked cargo-packager cargo-generate-rpm
       - name: Build
         run: cargo build --release --locked -p revry-cli -p revry-daemon -p revry-ui
+      - name: Seed the AppRun of cargo-packager with mode 0755
+        run: |
+          # cargo-packager 0.11 writes its downloaded AppRun with mode 0764 and
+          # copies it into the AppDir. appimagetool refuses an AppRun that not
+          # every user can run. cargo-packager keeps a file that exists.
+          d="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$d"
+          curl -fsSL -o "$d/AppRun-x86_64" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 0755 "$d/AppRun-x86_64"
       - name: Package AppImage and deb
         run: cargo packager --release --config packaging/linux/Packager.toml
       - name: Package rpm
