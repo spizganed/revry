@@ -123,4 +123,10 @@ for f in $D/clips/*; do
   echo "== $(basename "$f") $(du -h "$f" | cut -f1)"
   ffprobe -v error -show_entries stream=codec_type,codec_name,width,height,avg_frame_rate,bit_rate -show_entries format=duration,bit_rate -of compact "$f"
 done | tee -a $D/result.txt
+# The GPU path must hold: a failed DMA-BUF import falls back to SHM and
+# costs about 8 times the CPU.
+if grep -q "DMA-BUF import failed" $D/daemon.log; then
+  echo "FAIL: DMA-BUF import failed, capture used SHM:" | tee -a $D/result.txt
+  grep -m 3 "DMA-BUF import failed" $D/daemon.log | tee -a $D/result.txt
+fi
 echo DESKTOP-TEST-DONE
