@@ -1,6 +1,10 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -46,15 +50,24 @@ fn parse_error_line(line: &str) -> Option<String> {
     None
 }
 
+/// A parsed stderr line, sent from the reader thread.
+enum Line {
+    Progress(Progress),
+    Error(String),
+}
+
 impl Rclone {
     /// Upload `local_file` to `remote:folder/<file name>` with `rclone copyto`.
     /// `on_progress` runs for each stats line (about one a second).
+    /// When `cancel` becomes true, rclone is killed and the result is `Cancelled`.
+    /// The flag is checked about every 50 ms.
     pub fn upload(
         &self,
         local_file: &Path,
         remote: &str,
         folder: &str,
         on_progress: &mut dyn FnMut(Progress),
+        cancel: &AtomicBool,
     ) -> Result<(), CloudError> {
         let name = local_file
             .file_name()
@@ -75,16 +88,40 @@ impl Rclone {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        let mut last_error = None;
-        if let Some(p) = child.stderr.take() {
+        let (tx, rx) = mpsc::channel();
+        let stderr = child.stderr.take();
+        let reader = thread::spawn(move || {
+            let Some(p) = stderr else { return };
             for line in BufReader::new(p).lines().map_while(Result::ok) {
-                if let Some(pr) = parse_progress_line(&line) {
-                    on_progress(pr);
+                let msg = if let Some(pr) = parse_progress_line(&line) {
+                    Line::Progress(pr)
                 } else if let Some(e) = parse_error_line(&line) {
-                    last_error = Some(e);
+                    Line::Error(e)
+                } else {
+                    continue;
+                };
+                if tx.send(msg).is_err() {
+                    return;
                 }
             }
+        });
+        let mut last_error = None;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                // Do not join the reader: a child of rclone can keep the pipe open.
+                // The reader ends when the pipe closes.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CloudError::Cancelled);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Line::Progress(pr)) => on_progress(pr),
+                Ok(Line::Error(e)) => last_error = Some(e),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
+        let _ = reader.join();
         let status = child.wait()?;
         if status.success() {
             Ok(())

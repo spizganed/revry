@@ -7,6 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item, Table};
+
+use crate::profile::Recommended;
 
 /// What the daemon captures, and when.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +83,66 @@ impl Default for HotkeyConfig {
     }
 }
 
+/// Encoder settings that replace the GPU profile `[recommended]` values.
+/// A key that is not set keeps the profile value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodeOverrides {
+    /// `h264`, `hevc` or `av1`.
+    pub codec: Option<String>,
+    /// `cqp`, `vbr` or `cbr`.
+    pub rate_control: Option<String>,
+    /// CQP value (rate control `cqp`) or VBR target quality. Lower is better.
+    pub quality: Option<u32>,
+    /// Average bitrate in kbit/s for VBR and CBR.
+    pub bitrate_kbps: Option<u32>,
+    /// NVENC preset `p1` to `p7`. VA-API ignores it.
+    pub preset: Option<String>,
+    pub b_frames: Option<u32>,
+    pub keyframe_interval_sec: Option<u32>,
+    pub fps: Option<u32>,
+}
+
+impl EncodeOverrides {
+    /// True when no value is set.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Write the set values into `rec`. `quality` goes to `cqp_value` when
+    /// the resulting rate control is `cqp`, else to `target_quality`.
+    pub fn apply(&self, rec: &mut Recommended) {
+        if let Some(v) = &self.codec {
+            rec.codec.clone_from(v);
+        }
+        if let Some(v) = &self.rate_control {
+            rec.rate_control.clone_from(v);
+        }
+        if let Some(q) = self.quality {
+            if rec.rate_control == "cqp" {
+                rec.cqp_value = Some(q);
+            } else {
+                rec.target_quality = Some(q);
+            }
+        }
+        if let Some(v) = self.bitrate_kbps {
+            rec.average_bitrate = Some(v);
+        }
+        if let Some(v) = &self.preset {
+            rec.nvenc_preset = Some(v.clone());
+        }
+        if let Some(v) = self.b_frames {
+            rec.b_frames = v;
+        }
+        if let Some(v) = self.keyframe_interval_sec {
+            rec.keyframe_interval_sec = v;
+        }
+        if let Some(v) = self.fps {
+            rec.fps = v;
+        }
+    }
+}
+
 /// The user config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -99,6 +162,9 @@ pub struct Config {
     pub profile: Option<String>,
     /// Replay length in seconds. Empty: the profile value.
     pub buffer_seconds: Option<u32>,
+    /// Encoder values that replace the profile values.
+    #[serde(skip_serializing_if = "EncodeOverrides::is_empty")]
+    pub encode: EncodeOverrides,
 }
 
 impl Default for Config {
@@ -113,6 +179,7 @@ impl Default for Config {
             notify: false,
             profile: None,
             buffer_seconds: None,
+            encode: EncodeOverrides::default(),
         }
     }
 }
@@ -122,6 +189,9 @@ impl Default for Config {
 pub enum ConfigError {
     Io(PathBuf, std::io::Error),
     Parse(PathBuf, toml::de::Error),
+    /// `save` found a file that is not valid TOML. It is not overwritten.
+    Edit(PathBuf, toml_edit::TomlError),
+    Write(PathBuf, std::io::Error),
 }
 
 impl fmt::Display for ConfigError {
@@ -129,6 +199,12 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Io(p, e) => write!(f, "cannot read {}: {e}", p.display()),
             Self::Parse(p, e) => write!(f, "cannot parse {}: {e}", p.display()),
+            Self::Edit(p, e) => write!(
+                f,
+                "cannot parse {} (not changed, fix it first): {e}",
+                p.display()
+            ),
+            Self::Write(p, e) => write!(f, "cannot write {}: {e}", p.display()),
         }
     }
 }
@@ -150,6 +226,36 @@ impl Config {
         }
     }
 
+    /// Write the config to `path` and keep what the user wrote there:
+    /// comments, key order and keys that Revry does not know. A key that
+    /// Revry knows and that this config does not set is removed. A file
+    /// that does not parse is not changed.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        let write_err = |e| ConfigError::Write(path.into(), e);
+        let old = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(ConfigError::Io(path.into(), e)),
+        };
+        let mut doc: DocumentMut = old.parse().map_err(|e| ConfigError::Edit(path.into(), e))?;
+        let new_text = toml::to_string(self).map_err(|e| write_err(io::Error::other(e)))?;
+        let new: DocumentMut = new_text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| write_err(io::Error::other(e)))?;
+        merge(doc.as_table_mut(), new.as_table(), "");
+
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        if let Some(dir) = dir {
+            std::fs::create_dir_all(dir).map_err(write_err)?;
+        }
+        let tmp = path.with_extension(format!("toml.tmp{}", std::process::id()));
+        std::fs::write(&tmp, doc.to_string()).map_err(write_err)?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            write_err(e)
+        })
+    }
+
     /// `save_dir` with `~` expanded to `home`.
     pub fn save_dir_in(&self, home: Option<&Path>) -> PathBuf {
         expand_home(&self.save_dir, home)
@@ -158,6 +264,78 @@ impl Config {
     /// `save_dir` with `~` expanded to `$HOME`.
     pub fn resolved_save_dir(&self) -> PathBuf {
         self.save_dir_in(home_dir().as_deref())
+    }
+}
+
+/// The keys of each table that Revry writes. `save` removes these when the
+/// config does not set them. `table` is the dotted name; "" is the root.
+fn known_keys(table: &str) -> &'static [&'static str] {
+    match table {
+        "" => &[
+            "save_dir",
+            "capture",
+            "container",
+            "audio_split",
+            "hotkey",
+            "save_cue",
+            "notify",
+            "profile",
+            "buffer_seconds",
+            "encode",
+        ],
+        "capture" => &["mode", "monitor", "apps"],
+        "hotkey" => &["save_clip", "evdev"],
+        "encode" => &[
+            "codec",
+            "rate_control",
+            "quality",
+            "bitrate_kbps",
+            "preset",
+            "b_frames",
+            "keyframe_interval_sec",
+            "fps",
+        ],
+        _ => &[],
+    }
+}
+
+/// Copy the keys of `new` into `old`. An equal value stays as the user
+/// wrote it. A changed value keeps its comments. Known keys that `new` lacks
+/// are removed; a table that this empties is removed too.
+fn merge(old: &mut Table, new: &Table, name: &str) {
+    let child = |key: &str| {
+        if name.is_empty() {
+            key.to_string()
+        } else {
+            format!("{name}.{key}")
+        }
+    };
+    for (key, item) in new {
+        match (old.get_mut(key), item) {
+            (Some(Item::Table(o)), Item::Table(n)) => merge(o, n, &child(key)),
+            (Some(Item::Value(o)), Item::Value(n)) => {
+                if o.to_string().trim() != n.to_string().trim() {
+                    let mut value = n.clone();
+                    *value.decor_mut() = o.decor().clone();
+                    *o = value;
+                }
+            }
+            _ => {
+                old.insert(key, item.clone());
+            }
+        }
+    }
+    for key in known_keys(name) {
+        if new.contains_key(key) {
+            continue;
+        }
+        if let Some(Item::Table(o)) = old.get_mut(key) {
+            merge(o, &Table::new(), &child(key));
+            if !o.is_empty() {
+                continue;
+            }
+        }
+        old.remove(key);
     }
 }
 
@@ -309,6 +487,197 @@ mod tests {
             PathBuf::from("/home/u/Videos/Revry")
         );
         assert_eq!(c.save_dir_in(None), PathBuf::from("~/Videos/Revry"));
+    }
+
+    fn full_config() -> Config {
+        Config {
+            save_dir: PathBuf::from("/data/clips"),
+            capture: CaptureMode::Allowlist {
+                apps: vec!["cs2".into()],
+            },
+            container: ContainerKind::Mp4,
+            audio_split: false,
+            hotkey: HotkeyConfig {
+                save_clip: "Ctrl+Shift+S".into(),
+                evdev: true,
+            },
+            save_cue: false,
+            notify: true,
+            profile: Some("turing".into()),
+            buffer_seconds: Some(45),
+            encode: EncodeOverrides {
+                codec: Some("hevc".into()),
+                rate_control: Some("vbr".into()),
+                quality: Some(23),
+                bitrate_kbps: Some(30_000),
+                preset: Some("p4".into()),
+                b_frames: Some(1),
+                keyframe_interval_sec: Some(1),
+                fps: Some(30),
+            },
+        }
+    }
+
+    #[test]
+    fn save_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("new").join("config.toml");
+        for c in [Config::default(), full_config()] {
+            c.save(&path).unwrap();
+            assert_eq!(Config::load(&path).unwrap(), c);
+        }
+        // The same file saved again with other values.
+        let c = Config::default();
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), c);
+    }
+
+    #[test]
+    fn empty_encode_table_is_not_written() {
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("encode"), "{text}");
+    }
+
+    #[test]
+    fn known_keys_cover_everything_that_is_written() {
+        let all = [
+            full_config(),
+            Config {
+                capture: CaptureMode::Manual,
+                ..full_config()
+            },
+            Config {
+                capture: CaptureMode::default(),
+                ..full_config()
+            },
+        ];
+        for c in all {
+            let doc: DocumentMut = toml::to_string(&c).unwrap().parse().unwrap();
+            fn check(t: &Table, name: &str) {
+                for (k, v) in t {
+                    assert!(known_keys(name).contains(&k), "{name}.{k}");
+                    if let Item::Table(n) = v {
+                        let child = if name.is_empty() {
+                            k.to_string()
+                        } else {
+                            format!("{name}.{k}")
+                        };
+                        check(n, &child);
+                    }
+                }
+            }
+            check(doc.as_table(), "");
+        }
+    }
+
+    #[test]
+    fn save_keeps_comments_and_unknown_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my clips\nsave_dir = '/old'   # keep this\nfuture_key = 7\nnotify = true\n\n\
+             [hotkey]\n# the key\nsave_clip = \"Alt+F10\"\nextra = 1\n",
+        )
+        .unwrap();
+        let mut c = Config::load(&path).unwrap();
+        c.save_dir = PathBuf::from("/new");
+        c.hotkey.save_clip = "Alt+F9".into();
+        c.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my clips"), "{text}");
+        assert!(text.contains("# keep this"), "{text}");
+        assert!(text.contains("# the key"), "{text}");
+        assert!(text.contains("future_key = 7"), "{text}");
+        assert!(text.contains("extra = 1"), "{text}");
+        assert!(text.contains("save_dir = \"/new\"   # keep this"), "{text}");
+        assert_eq!(Config::load(&path).unwrap(), c);
+    }
+
+    #[test]
+    fn save_removes_keys_that_are_not_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let mut c = full_config();
+        c.save(&path).unwrap();
+        // Allowlist to desktop: `apps` goes, `monitor` comes.
+        c.capture = CaptureMode::default();
+        c.profile = None;
+        c.buffer_seconds = None;
+        c.encode.fps = None;
+        c.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for gone in ["apps", "profile", "buffer_seconds", "fps"] {
+            assert!(!text.contains(gone), "{gone} in {text}");
+        }
+        assert!(text.contains("monitor"), "{text}");
+        assert_eq!(Config::load(&path).unwrap(), c);
+        // All overrides cleared: the table goes.
+        c.encode = EncodeOverrides::default();
+        c.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("encode"), "{text}");
+        assert_eq!(Config::load(&path).unwrap(), c);
+    }
+
+    #[test]
+    fn save_keeps_unknown_keys_of_an_encode_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[encode]\nfps = 30\nmystery = 1\n").unwrap();
+        Config::default().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("mystery = 1") && !text.contains("fps"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn save_does_not_overwrite_a_bad_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "save_dir = [oops\n").unwrap();
+        let err = Config::default().save(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Edit(..)), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "save_dir = [oops\n"
+        );
+    }
+
+    #[test]
+    fn overrides_apply_over_the_profile() {
+        let mut rec = crate::ProfileSet::builtin()
+            .resolve(crate::Vendor::Nvidia, "ada", None)
+            .unwrap()
+            .recommended
+            .clone();
+        assert!(EncodeOverrides::default().is_empty());
+        let before = rec.clone();
+        EncodeOverrides::default().apply(&mut rec);
+        assert_eq!(rec, before);
+        let o = EncodeOverrides {
+            quality: Some(18),
+            fps: Some(30),
+            ..EncodeOverrides::default()
+        };
+        assert!(!o.is_empty());
+        o.apply(&mut rec);
+        assert_eq!(
+            (rec.cqp_value, rec.fps, rec.target_quality),
+            (Some(18), 30, None)
+        );
+        let o = EncodeOverrides {
+            rate_control: Some("vbr".into()),
+            quality: Some(20),
+            bitrate_kbps: Some(40_000),
+            ..EncodeOverrides::default()
+        };
+        o.apply(&mut rec);
+        assert_eq!(rec.target_quality, Some(20));
+        assert_eq!(rec.average_bitrate, Some(40_000));
+        assert_eq!(rec.cqp_value, Some(18));
     }
 
     #[test]

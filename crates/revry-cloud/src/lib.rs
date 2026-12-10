@@ -13,5 +13,5 @@ mod upload;
 pub use error::CloudError;
 pub use nas::{NasForm, NasKind, NasSecret};
 pub use oauth::{OAuthCredentials, OAuthProvider, Question};
-pub use rclone::{Rclone, config_path, locate_rclone};
+pub use rclone::{Rclone, config_path, locate_rclone, remote_label};
 pub use upload::{Progress, parse_progress_line};

@@ -6,7 +6,7 @@ pub mod gpu;
 pub mod ipc;
 pub mod profile;
 
-pub use config::{CaptureMode, Config, ContainerKind, HotkeyConfig};
+pub use config::{CaptureMode, Config, ContainerKind, EncodeOverrides, HotkeyConfig};
 pub use profile::{
     Architecture, GpuProfile, ProfileError, ProfileSet, Recommended, Vendor, effective_b_frames,
 };

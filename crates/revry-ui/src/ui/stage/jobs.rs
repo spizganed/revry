@@ -28,13 +28,13 @@ use crate::tokens::{Look, PROGRESS_DELAY, PROGRESS_TICK, SNACK_HIDE, size, space
 
 /// The running Save or Shrink. Only one runs at a time.
 pub(super) struct Job {
-    source: PathBuf,
-    since: Instant,
-    kind: JobKind,
-    _task: gpui_kit::Task<()>,
+    pub(super) source: PathBuf,
+    pub(super) since: Instant,
+    pub(super) kind: JobKind,
+    pub(super) _task: gpui_kit::Task<()>,
 }
 
-enum JobKind {
+pub(super) enum JobKind {
     Save {
         /// 0.0 to 1.0, as `f32` bits: the export writes it, render reads it.
         progress: Arc<AtomicU32>,
@@ -44,12 +44,21 @@ enum JobKind {
         target_mb: u32,
         cancel: ShrinkCancel,
     },
+    Upload {
+        /// The provider name, for the status text.
+        label: String,
+        /// 0.0 to 1.0, as `f32` bits: the upload writes it, render reads it.
+        progress: Arc<AtomicU32>,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 impl Job {
     pub(super) fn cancel(&self) {
         match &self.kind {
-            JobKind::Save { cancel, .. } => cancel.store(true, Ordering::Relaxed),
+            JobKind::Save { cancel, .. } | JobKind::Upload { cancel, .. } => {
+                cancel.store(true, Ordering::Relaxed)
+            }
             JobKind::Shrink { cancel, .. } => cancel.cancel(),
         }
     }
@@ -70,7 +79,7 @@ enum SaveMsg {
 }
 
 impl Stage {
-    fn show_snack(&mut self, error: bool, text: String, cx: &mut Context<Self>) {
+    pub(super) fn show_snack(&mut self, error: bool, text: String, cx: &mut Context<Self>) {
         self.snack_id += 1;
         let id = self.snack_id;
         self.snack = Some(Snack {
@@ -95,7 +104,7 @@ impl Stage {
 
     /// Redraw while a job runs, so its progress shows after
     /// `PROGRESS_DELAY` and moves.
-    fn tick_while_busy(cx: &mut Context<Self>) {
+    pub(super) fn tick_while_busy(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(PROGRESS_TICK).await;
@@ -337,6 +346,35 @@ impl Stage {
                                 .test_support(),
                         )
                 }
+                JobKind::Upload {
+                    label, progress, ..
+                } => {
+                    let progress = f32::from_bits(progress.load(Ordering::Relaxed));
+                    h_flex()
+                        .gap(space::SM)
+                        .child(
+                            Progress::new("upload-progress")
+                                .w(size::PROGRESS_W)
+                                .value(progress * 100.0)
+                                .color(look.c(|p| p.text)),
+                        )
+                        .child(
+                            div()
+                                .id("job-status")
+                                .font_family(look.mono_font())
+                                .text_size(text::DETAIL)
+                                .text_color(look.c(|p| p.text))
+                                .child(format!("{label} {:.0} %", progress * 100.0))
+                                .tooltip({
+                                    let tip: SharedString = format!("Uploading to {label}").into();
+                                    move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
+                                    }
+                                })
+                                .test_support(),
+                        )
+                }
                 JobKind::Shrink { target_mb, .. } => h_flex()
                     .gap(space::SM)
                     .child(Spinner::new().xsmall().color(look.c(|p| p.text_muted)))
@@ -396,7 +434,8 @@ impl Stage {
                     .disabled(save_reason.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
-            .child(self.render_shrink(look, cx));
+            .child(self.render_shrink(look, cx))
+            .child(self.render_upload(look, cx));
         reveal(idle, ("actions-idle", self.job_seq as usize), cx)
     }
 
@@ -427,6 +466,7 @@ impl Stage {
                 entity.update(cx, |this, cx| {
                     this.shrink_open = *open;
                     if *open {
+                        this.upload_open = false;
                         this.shrink_error = None;
                     }
                     cx.notify();
@@ -594,7 +634,7 @@ impl Stage {
     }
 }
 
-fn file_name(path: &Path) -> String {
+pub(super) fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),

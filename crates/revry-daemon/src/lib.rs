@@ -21,8 +21,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use revry_audio::RoutingRules;
-use revry_core::ipc::{self, Request, Response, StatusInfo};
-use revry_core::{CaptureMode, Config, ContainerKind, GpuProfile, ProfileSet};
+use revry_core::ipc::{self, DaemonInfo, HotkeyInfo, Request, Response, StatusInfo};
+use revry_core::{CaptureMode, Config, ContainerKind, EncodeOverrides, GpuProfile, ProfileSet};
 use revry_encode::{BackendPreference, Container, DEFAULT_AUDIO_BITRATE, Snapshot, StreamParams};
 
 use backoff::Backoff;
@@ -75,67 +75,107 @@ pub fn dev_profile(fps: u32) -> GpuProfile {
     .expect("dev profile parses")
 }
 
-/// Build the pipeline spec from the options. Errors say why no pipeline
-/// can run (for example no supported GPU).
-pub fn pipeline_spec(opts: &Options) -> Result<PipelineSpec, String> {
-    let (profile, preference, source) = match opts.synthetic {
-        Some(v) => (
-            dev_profile(v.fps),
-            BackendPreference::Software,
-            Source::Synthetic(v),
-        ),
+/// The profile the recorder uses: the `[encode]` overrides first, then the
+/// B-frame clamp. The clamp comes last, so a user value never exceeds the
+/// probed limit. `max_bframes` is `None` when there is no probe.
+fn finalize_profile(
+    mut p: GpuProfile,
+    overrides: &EncodeOverrides,
+    max_bframes: Option<u32>,
+) -> GpuProfile {
+    overrides.apply(&mut p.recommended);
+    if let Some(max) = max_bframes {
+        p.recommended.b_frames = revry_core::effective_b_frames(&p, max);
+    }
+    p
+}
+
+/// Build the pipeline spec from the options, and the `Info` answer without
+/// the hotkey. The spec error says why no pipeline can run (for example no
+/// supported GPU).
+pub fn pipeline_spec(opts: &Options) -> (Result<PipelineSpec, String>, DaemonInfo) {
+    let none = EncodeOverrides::default();
+    let (profile, info, preference, source) = match opts.synthetic {
+        Some(v) => {
+            let info = DaemonInfo {
+                gpu: None,
+                vendor: None,
+                recommended: Some(dev_profile(v.fps)),
+                active: Some(finalize_profile(
+                    dev_profile(v.fps),
+                    &opts.config.encode,
+                    None,
+                )),
+                profile_error: None,
+                hotkey: HotkeyInfo::default(),
+            };
+            (
+                Ok(info.active.clone().expect("set above")),
+                info,
+                BackendPreference::Software,
+                Source::Synthetic(v),
+            )
+        }
         None => {
             let set = ProfileSet::builtin();
             let gpus = revry_core::gpu::probe_drm(Path::new("/sys/class/drm"));
+            let gpu = revry_core::gpu::pick_gpu(&gpus);
             // The probe opens real encoders: run it once here, before the
-            // recording encoder opens.
-            let caps = revry_core::gpu::pick_gpu(&gpus)
-                .and_then(|g| g.vendor())
-                .and_then(revry_encode::probe);
-            let p = revry_core::gpu::resolve_profile(
-                &set,
-                &gpus,
-                opts.config.profile.as_deref(),
-                caps.as_ref(),
-            )
-            .ok_or_else(|| {
-                format!(
-                    "no GPU profile for {:?} (set `profile` in {})",
-                    gpus.iter().map(|g| g.pci_id()).collect::<Vec<_>>(),
-                    revry_core::config::config_path().display()
-                )
-            })?;
-            log::info!("profile: {}", p.architecture.generation);
-            // Clamp the B-frames to the probed limit. Every encoder open
-            // (recording and Shrink) takes the profile from the spec.
-            let mut p = p.clone();
-            if let Some(c) = &caps {
-                p.recommended.b_frames = revry_core::effective_b_frames(&p, c.max_bframes);
+            // recording encoder opens. Both profiles below use this result.
+            let caps = gpu.and_then(|g| g.vendor()).and_then(revry_encode::probe);
+            let max = caps.as_ref().map(|c| c.max_bframes);
+            let resolve = |forced: Option<&str>| {
+                revry_core::gpu::resolve_profile(&set, &gpus, forced, caps.as_ref()).cloned()
+            };
+            let active = resolve(opts.config.profile.as_deref())
+                .map(|p| finalize_profile(p, &opts.config.encode, max))
+                .ok_or_else(|| {
+                    format!(
+                        "no GPU profile for {:?} (set `profile` in {})",
+                        gpus.iter().map(|g| g.pci_id()).collect::<Vec<_>>(),
+                        revry_core::config::config_path().display()
+                    )
+                });
+            if let Ok(p) = &active {
+                log::info!("profile: {}", p.architecture.generation);
             }
-            (p, BackendPreference::Auto, Source::Capture)
+            // Every encoder open (recording and Shrink) takes the profile
+            // from the spec.
+            let info = DaemonInfo {
+                gpu: gpu.map(|g| g.pci_id()),
+                vendor: gpu.and_then(|g| g.vendor()),
+                recommended: resolve(None).map(|p| finalize_profile(p, &none, max)),
+                active: active.as_ref().ok().cloned(),
+                profile_error: active.as_ref().err().cloned(),
+                hotkey: HotkeyInfo::default(),
+            };
+            (active, info, BackendPreference::Auto, Source::Capture)
         }
     };
-    let buffer_seconds = opts
-        .buffer_seconds
-        .or(opts.config.buffer_seconds)
-        .unwrap_or(profile.recommended.buffer_seconds)
-        .max(1);
-    let routing = RoutingRules {
-        split: opts.config.audio_split,
-        ..RoutingRules::default()
-    };
-    Ok(PipelineSpec {
-        profile,
-        preference,
-        buffer_seconds,
-        routing,
-        audio_bitrate: DEFAULT_AUDIO_BITRATE,
-        source,
-        monitor: match &opts.config.capture {
-            CaptureMode::Desktop { monitor } => monitor::parse_index(monitor),
-            _ => None,
-        },
-    })
+    let spec = profile.map(|profile| {
+        let buffer_seconds = opts
+            .buffer_seconds
+            .or(opts.config.buffer_seconds)
+            .unwrap_or(profile.recommended.buffer_seconds)
+            .max(1);
+        let routing = RoutingRules {
+            split: opts.config.audio_split,
+            ..RoutingRules::default()
+        };
+        PipelineSpec {
+            profile,
+            preference,
+            buffer_seconds,
+            routing,
+            audio_bitrate: DEFAULT_AUDIO_BITRATE,
+            source,
+            monitor: match &opts.config.capture {
+                CaptureMode::Desktop { monitor } => monitor::parse_index(monitor),
+                _ => None,
+            },
+        }
+    });
+    (spec, info)
 }
 
 #[derive(Default)]
@@ -223,6 +263,12 @@ pub struct Daemon {
     config: Config,
     save_dir: PathBuf,
     spec: Result<PipelineSpec, String>,
+    /// The `Info` answer. The hotkey part is in `hotkey`.
+    info: DaemonInfo,
+    /// Written by the hotkey backends when they bind.
+    hotkey: Arc<Mutex<HotkeyInfo>>,
+    /// `Restart` was requested: `main` starts the process again.
+    restart: AtomicBool,
     inner: Mutex<Inner>,
     /// Serializes pipeline starts and stops. A start can take long (the
     /// portal dialog), so `inner` is not held for it.
@@ -250,7 +296,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Daemon {
     pub fn new(opts: &Options, stop: Arc<AtomicBool>) -> Arc<Self> {
-        let spec = pipeline_spec(opts);
+        let (spec, info) = pipeline_spec(opts);
         if let Err(e) = &spec {
             log::error!("pipeline: {e}");
         }
@@ -263,6 +309,9 @@ impl Daemon {
             save_dir: opts.config.resolved_save_dir(),
             config: opts.config.clone(),
             spec,
+            info,
+            hotkey: Arc::new(Mutex::new(HotkeyInfo::default())),
+            restart: AtomicBool::new(false),
             inner: Mutex::new(inner),
             control: Mutex::new(()),
             stop,
@@ -279,6 +328,19 @@ impl Daemon {
     /// Ask the daemon to exit.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// True after a `Restart` request. The caller starts the process again
+    /// when `run` returns.
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::Relaxed)
+    }
+
+    fn info(&self) -> DaemonInfo {
+        DaemonInfo {
+            hotkey: lock(&self.hotkey).clone(),
+            ..self.info.clone()
+        }
     }
 
     pub fn save_dir(&self) -> &Path {
@@ -592,6 +654,12 @@ impl Daemon {
                 self.request_stop();
                 Response::Ok
             }
+            Request::Info => Response::Info(self.info()),
+            Request::Restart => {
+                self.restart.store(true, Ordering::Relaxed);
+                self.request_stop();
+                Response::Ok
+            }
             Request::Shrink { input, target_mb } => match self.shrink(input, *target_mb, gone) {
                 Ok(p) => Response::Shrunk(p),
                 Err(e) => Response::Error(e),
@@ -762,6 +830,7 @@ pub fn run(listener: &UnixListener, daemon: &Arc<Daemon>, desktop: bool) {
             &daemon.config.hotkey.save_clip,
             daemon.config.hotkey.evdev,
             trigger,
+            Arc::clone(&daemon.hotkey),
         );
         tray::spawn(daemon);
     }
@@ -882,6 +951,73 @@ mod tests {
             job_exe: None,
         };
         Daemon::new(&opts, stop)
+    }
+
+    fn synthetic_daemon(config: Config) -> Arc<Daemon> {
+        let opts = Options {
+            config,
+            synthetic: Some(SyntheticVideo::default()),
+            buffer_seconds: Some(5),
+            desktop: false,
+            job_exe: None,
+        };
+        Daemon::new(&opts, Arc::new(AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn info_reports_the_dev_profile_and_the_overrides() {
+        let fps = SyntheticVideo::default().fps;
+        let config = Config {
+            encode: EncodeOverrides {
+                quality: Some(19),
+                fps: Some(24),
+                ..EncodeOverrides::default()
+            },
+            ..Config::default()
+        };
+        let d = synthetic_daemon(config);
+        let Response::Info(info) = d.handle_request(&Request::Info) else {
+            panic!("no info");
+        };
+        assert_eq!(
+            (info.gpu, info.vendor, info.profile_error),
+            (None, None, None)
+        );
+        assert_eq!(info.recommended, Some(dev_profile(fps)));
+        let active = info.active.unwrap().recommended;
+        assert_eq!((active.cqp_value, active.fps), (Some(19), 24));
+        assert_eq!(info.hotkey, HotkeyInfo::default());
+        // No overrides: active is the dev profile.
+        let d = synthetic_daemon(Config::default());
+        let Response::Info(info) = d.handle_request(&Request::Info) else {
+            panic!("no info");
+        };
+        assert_eq!(info.active, info.recommended);
+    }
+
+    #[test]
+    fn restart_sets_the_flags() {
+        let d = synthetic_daemon(Config::default());
+        assert!(!d.restart_requested() && !d.stop_flag().load(Ordering::Relaxed));
+        assert_eq!(d.handle_request(&Request::Restart), Response::Ok);
+        assert!(d.restart_requested() && d.stop_flag().load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn overrides_apply_before_the_b_frame_clamp() {
+        let over = EncodeOverrides {
+            b_frames: Some(4),
+            ..EncodeOverrides::default()
+        };
+        let p = finalize_profile(dev_profile(60), &over, Some(2));
+        assert_eq!(p.recommended.b_frames, 2);
+        let p = finalize_profile(dev_profile(60), &over, Some(8));
+        assert_eq!(p.recommended.b_frames, 4);
+        // A profile with B-frames and a limit of 0: the clamp wins.
+        let p = finalize_profile(dev_profile(60), &over, Some(0));
+        assert_eq!(p.recommended.b_frames, 0);
+        let p = finalize_profile(dev_profile(60), &over, None);
+        assert_eq!(p.recommended.b_frames, 4);
     }
 
     #[test]

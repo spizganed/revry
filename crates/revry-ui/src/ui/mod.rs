@@ -2,6 +2,7 @@
 //! footer) and the stage (player, transport, action strip and editor deck).
 
 mod app;
+mod setup;
 mod stage;
 mod widgets;
 
@@ -15,8 +16,12 @@ use gpui_kit::{
 };
 use revry_core::config::{Config, config_path};
 
-pub use app::RevryApp;
-pub use stage::{DeckTab, PlayStats, Stage, StageEvent};
+use crate::cloud::CloudPaths;
+use crate::setup::Session;
+
+pub use app::{RevryApp, Screen};
+pub use setup::{CloudPanel, Mode, Setup, SetupEvent, SetupOptions};
+pub use stage::{DeckTab, PlayStats, Stage, StageEvent, UploadRemotes};
 
 use crate::prefs::{self, Prefs};
 use crate::tokens::{self, Look};
@@ -53,7 +58,12 @@ gpui_kit::actions!(
         SaveClip,
         /// Open the Shrink popover.
         OpenShrink,
-        /// Cancel the running save or shrink, else close the message.
+        /// Open the Upload popover.
+        OpenUpload,
+        /// Open the settings page.
+        OpenSettings,
+        /// Cancel the running save, shrink or upload, else close the popover
+        /// or the message.
         Dismiss,
         /// Switch the output format between MKV and MP4.
         ToggleFormat,
@@ -79,6 +89,14 @@ pub const SEEK_STEP: Duration = Duration::from_secs(5);
 /// Inputs of the UI. `from_config` reads the real files; tests build it.
 #[derive(Debug, Clone)]
 pub struct AppOptions {
+    /// `config.toml`. Settings and the wizard write it.
+    pub config_path: PathBuf,
+    /// The config as read at start. Defaults when the file is missing or bad.
+    pub config: Config,
+    /// No `config.toml` yet: show the first-launch wizard.
+    pub first_launch: bool,
+    pub cloud: CloudPaths,
+    pub session: Session,
     pub save_dir: PathBuf,
     /// Error text if `config.toml` could not be read.
     pub config_error: Option<String>,
@@ -105,9 +123,14 @@ impl AppOptions {
         };
         let prefs_path = prefs::path();
         Self {
+            first_launch: crate::setup::is_first_launch(&path),
+            config_path: path,
+            cloud: CloudPaths::from_env(),
+            session: Session::detect(),
             save_dir: config.resolved_save_dir(),
             config_error,
             hotkey: config.hotkey.save_clip.clone(),
+            config,
             socket: revry_core::ipc::socket_path(),
             daemon_program: crate::daemon::daemon_program(),
             thumbs_dir: crate::thumbs::cache_dir(),
@@ -139,6 +162,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, plain),
         KeyBinding::new("ctrl-s", SaveClip, ctx),
         KeyBinding::new("ctrl-shift-s", OpenShrink, ctx),
+        KeyBinding::new("ctrl-u", OpenUpload, ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, ctx),
         KeyBinding::new("ctrl-1", ShowTrimTab, ctx),
         KeyBinding::new("ctrl-2", ShowAudioTab, ctx),
         KeyBinding::new("alt-1", MuteTrack1, ctx),

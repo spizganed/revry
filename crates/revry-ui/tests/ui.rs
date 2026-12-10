@@ -15,8 +15,24 @@ use revry_ui::tokens::{Look, ThemeName};
 use revry_ui::ui::{self, DeckTab, ThemeDaylightPaper};
 use revry_ui::{AppOptions, RevryApp};
 
+/// The fake rclone of the `revry-cloud` tests.
+fn fake_rclone() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../revry-cloud/tests/fixtures/fake-rclone.sh")
+}
+
 fn options(save_dir: &Path, cache: &Path) -> AppOptions {
     AppOptions {
+        config_path: cache.join("config/revry/config.toml"),
+        config: revry_core::Config {
+            save_dir: save_dir.to_path_buf(),
+            ..Default::default()
+        },
+        first_launch: false,
+        cloud: revry_ui::cloud::CloudPaths {
+            bin: Some(fake_rclone()),
+            config: cache.join("config/revry/rclone.conf"),
+        },
+        session: revry_ui::setup::Session::X11,
         save_dir: save_dir.to_path_buf(),
         config_error: None,
         hotkey: "Alt+F10".into(),
@@ -449,6 +465,285 @@ async fn shrink_needs_the_daemon_and_opens_a_popover(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.try_find("shrink-content").is_none());
         assert!(window.find("snack-text").visible());
+    })
+    .unwrap();
+}
+
+fn setup_of(app: &Entity<RevryApp>, cx: &mut TestAppContext) -> Entity<revry_ui::ui::Setup> {
+    cx.update(|cx| app.read(cx).setup().cloned().expect("a setup page"))
+}
+
+#[gpui_kit::test]
+async fn wizard_opens_on_first_launch_and_walks_the_steps(cx: &mut TestAppContext) {
+    use revry_ui::setup::Step;
+    use revry_ui::ui::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mut opts = options(dir.path(), cache.path());
+    opts.first_launch = true;
+    let config_path = opts.config_path.clone();
+    let (handle, app) = open(opts, cx).await;
+    cx.update(|cx| assert_eq!(app.read(cx).screen(), ui::Screen::Wizard));
+    let setup = setup_of(&app, cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("wizard").visible());
+        assert!(
+            window.try_find("sidebar-content").is_none(),
+            "no library behind it"
+        );
+        assert_eq!(window.find("wizard-back").disabled(), Some(true));
+        // Specific apps without an app blocks Next and says why.
+        window.click(("capture-mode", 1usize), cx);
+        window.render_frame(cx);
+        let next = window.find("wizard-next");
+        assert_eq!(next.disabled(), Some(true));
+        assert!(next.description().unwrap().contains("Add at least one app"));
+        // Add an app: Next works again.
+        window.click("app-input", cx);
+        window.input("cs2", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    // The input sends Enter as an event: it arrives when the update ends.
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("wizard-next").disabled(), Some(true));
+        assert!(window.find(("app-chip", 0usize)).visible());
+    })
+    .unwrap();
+    for step in [Step::Audio, Step::Gpu, Step::Keys, Step::Cloud] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("wizard-next", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(setup.read(cx).mode(), Mode::Wizard(step)));
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("cloud-panel").visible());
+        window.click("wizard-back", cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(setup.read(cx).mode(), Mode::Wizard(Step::Keys)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find("change-key").visible(),
+            "X11 has the key recorder"
+        );
+        window.click("wizard-next", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("wizard-next")
+                .description()
+                .unwrap()
+                .contains("start")
+        );
+        window.click("wizard-next", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(app.read(cx).screen(), ui::Screen::Main);
+        assert!(app.read(cx).setup().is_none());
+    });
+    let saved = revry_core::Config::load(&config_path).unwrap();
+    assert_eq!(
+        saved.capture,
+        revry_core::CaptureMode::Allowlist {
+            apps: vec!["cs2".into()]
+        }
+    );
+    assert!(!revry_ui::setup::is_first_launch(&config_path));
+}
+
+#[gpui_kit::test]
+async fn settings_change_saves_config_and_recommended_resets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opts = options(dir.path(), cache.path());
+    let config_path = opts.config_path.clone();
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config_path,
+        "# my clips\nsave_dir = \"/tmp/x\"\nfuture_key = 1\n",
+    )
+    .unwrap();
+    let (handle, app) = open(opts, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-,", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings").visible());
+        let save = window.find("settings-save");
+        assert_eq!(save.disabled(), Some(true));
+        assert!(save.description().unwrap().contains("Nothing changed"));
+        // Recommended is disabled: the values are the defaults.
+        assert_eq!(window.find("recommended").disabled(), Some(true));
+        // 30 s replay length.
+        window.click(("buffer", 1usize), cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("settings-save").disabled(), Some(true));
+        assert_ne!(window.find("recommended").disabled(), Some(true));
+        window.click("settings-save", cx);
+        window.render_frame(cx);
+        assert!(window.find("settings-status").visible());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(app.read(cx).config().buffer_seconds, Some(30)));
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(
+        text.contains("# my clips") && text.contains("future_key = 1"),
+        "{text}"
+    );
+    assert_eq!(
+        revry_core::Config::load(&config_path)
+            .unwrap()
+            .buffer_seconds,
+        Some(30)
+    );
+    let setup = setup_of(&app, cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("recommended", cx);
+        window.render_frame(cx);
+        // Another category, then the Advanced drawer.
+        window.click(("settings-category", 3usize), cx);
+        window.render_frame(cx);
+        assert!(window.find("folder-input").visible());
+        window.click("advanced-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.find("evdev").visible());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert_eq!(setup.read(cx).draft().buffer_seconds, None);
+        assert!(setup.read(cx).is_dirty(), "the reset waits for Save");
+        assert_eq!(app.read(cx).screen(), ui::Screen::Main);
+    });
+}
+
+#[gpui_kit::test]
+async fn upload_popover_lists_remotes_and_uploads(cx: &mut TestAppContext) {
+    use revry_ui::ui::UploadRemotes;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    video_clip(&dir.path().join("clip.mkv"), 1);
+    let (handle, app) = open_clip(dir.path(), cache.path(), cx).await;
+    let stage = cx.update(|cx| app.read(cx).stage().clone());
+    // Empty: no provider yet.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("ctrl-u", cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the remote list", |app, cx| {
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Ready(_)
+        )
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("upload-empty").visible());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    // A remote: the list shows it and an upload runs to the end.
+    std::fs::write(
+        cache.path().join("config/revry/rclone.conf"),
+        "[revry_dropbox]\ntype = dropbox\n",
+    )
+    .unwrap();
+    cx.update(|cx| stage.update(cx, |s, cx| s.open_upload(cx)));
+    wait_for(
+        cx,
+        handle,
+        &app,
+        "the remote",
+        |app, cx| matches!(app.stage().read(cx).upload_remotes(), UploadRemotes::Ready(l) if !l.is_empty()),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("upload-remotes").visible());
+        window.click(("upload-to", 0usize), cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the upload result", |app, cx| {
+        app.stage().read(cx).upload_block().is_none() && !app.stage().read(cx).upload_open()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("snack-text").visible());
+        // "Connect a provider" opens Settings at Cloud.
+        window.press("ctrl-u", cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the popover", |app, cx| {
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Ready(_)
+        )
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("connect-provider-link", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("cloud-panel").visible());
+    })
+    .unwrap();
+    cx.update(|cx| assert_eq!(app.read(cx).screen(), ui::Screen::Settings));
+}
+
+#[gpui_kit::test]
+async fn upload_without_rclone_says_what_to_do(cx: &mut TestAppContext) {
+    use revry_ui::ui::UploadRemotes;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    video_clip(&dir.path().join("clip.mkv"), 1);
+    let mut opts = options(dir.path(), cache.path());
+    opts.cloud.bin = Some("/nonexistent/rclone".into());
+    let (handle, app) = open(opts, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Opening: Upload is disabled with the reason.
+        window.press("down", cx);
+        window.render_frame(cx);
+        let upload = window.find("upload");
+        assert_eq!(upload.disabled(), Some(true));
+        assert!(upload.description().unwrap().contains("still opening"));
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the first frame", |app, cx| {
+        app.stage().read(cx).is_ready()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("upload", cx);
+    })
+    .unwrap();
+    wait_for(cx, handle, &app, "the error", |app, cx| {
+        matches!(
+            app.stage().read(cx).upload_remotes(),
+            UploadRemotes::Failed(_)
+        )
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("upload-error").visible());
     })
     .unwrap();
 }

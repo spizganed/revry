@@ -13,7 +13,16 @@
 //! for a compositor bind.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use revry_core::ipc::{HotkeyBackend, HotkeyInfo};
+
+/// The bound key state. A backend writes it when it binds.
+pub type SharedInfo = Arc<Mutex<HotkeyInfo>>;
+
+fn set_info(info: &SharedInfo, backend: HotkeyBackend, trigger: Option<String>) {
+    *info.lock().unwrap_or_else(|e| e.into_inner()) = HotkeyInfo { backend, trigger };
+}
 
 /// The callback a backend calls on a key press.
 pub type Trigger = Arc<dyn Fn() + Send + Sync>;
@@ -92,6 +101,23 @@ impl Hotkey {
         }
         let key = normalize_key(key).ok_or_else(|| ParseError(format!("{s}: unknown key")))?;
         Ok(Self { mods, key })
+    }
+
+    /// The key as text, for example `Ctrl+Shift+S`.
+    pub fn label(&self) -> String {
+        let mut out = Vec::new();
+        for (on, name) in [
+            (self.mods.ctrl, "Ctrl"),
+            (self.mods.alt, "Alt"),
+            (self.mods.shift, "Shift"),
+            (self.mods.logo, "Super"),
+        ] {
+            if on {
+                out.push(name);
+            }
+        }
+        out.push(&self.key);
+        out.join("+")
     }
 
     /// The trigger in the XDG "shortcuts" format, for example `ALT+F10`.
@@ -177,7 +203,7 @@ impl Hotkey {
 
 /// Start the hotkey backends for this session. Returns at once; each
 /// backend runs on its own thread.
-pub fn start(spec: &str, evdev: bool, trigger: Trigger) {
+pub fn start(spec: &str, evdev: bool, trigger: Trigger, info: SharedInfo) {
     let hotkey = match Hotkey::parse(spec) {
         Ok(h) => h,
         Err(e) => {
@@ -189,15 +215,15 @@ pub fn start(spec: &str, evdev: bool, trigger: Trigger) {
     {
         let env = |n: &str| std::env::var_os(n).is_some_and(|v| !v.is_empty());
         let fallback: Fallback = if evdev {
-            let (h, t) = (hotkey.clone(), Arc::clone(&trigger));
-            Box::new(move || evdev::spawn(h, t))
+            let (h, t, i) = (hotkey.clone(), Arc::clone(&trigger), Arc::clone(&info));
+            Box::new(move || evdev::spawn(h, t, i))
         } else {
             Box::new(|| {})
         };
         if env("WAYLAND_DISPLAY") {
-            portal::spawn(hotkey, trigger, fallback);
+            portal::spawn(hotkey, trigger, info, fallback);
         } else if env("DISPLAY") {
-            x11::spawn(hotkey, trigger, fallback);
+            x11::spawn(hotkey, trigger, info, fallback);
         } else {
             log::info!("hotkey: no Wayland or X11 session; {FALLBACK_HINT}");
             fallback();
@@ -205,7 +231,7 @@ pub fn start(spec: &str, evdev: bool, trigger: Trigger) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (hotkey, evdev, trigger);
+        let _ = (hotkey, evdev, trigger, info);
         log::info!("hotkey: no backend on this platform; {FALLBACK_HINT}");
     }
 }
@@ -216,9 +242,10 @@ mod portal {
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
     use futures_util::StreamExt;
 
-    use super::{FALLBACK_HINT, Fallback, Hotkey, Trigger};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info};
+    use revry_core::ipc::HotkeyBackend;
 
-    pub fn spawn(hotkey: Hotkey, trigger: Trigger, fallback: Fallback) {
+    pub fn spawn(hotkey: Hotkey, trigger: Trigger, info: SharedInfo, fallback: Fallback) {
         let r = std::thread::Builder::new()
             .name("revry-hotkey-portal".into())
             .spawn(move || {
@@ -232,7 +259,9 @@ mod portal {
                         return;
                     }
                 };
-                match rt.block_on(run(&hotkey, &trigger)) {
+                let result = rt.block_on(run(&hotkey, &trigger, &info));
+                set_info(&info, HotkeyBackend::None, None);
+                match result {
                     Err(e) => {
                         log::warn!("hotkey portal: GlobalShortcuts failed: {e}; {FALLBACK_HINT}");
                     }
@@ -245,7 +274,7 @@ mod portal {
         }
     }
 
-    async fn run(hotkey: &Hotkey, trigger: &Trigger) -> ashpd::Result<()> {
+    async fn run(hotkey: &Hotkey, trigger: &Trigger, info: &SharedInfo) -> ashpd::Result<()> {
         let portal = GlobalShortcuts::new().await?;
         let session = portal
             .create_session(CreateSessionOptions::default())
@@ -263,6 +292,13 @@ mod portal {
                 s.id(),
                 s.trigger_description()
             );
+            if s.id() == "save-clip" {
+                set_info(
+                    info,
+                    HotkeyBackend::Portal,
+                    Some(s.trigger_description().to_string()),
+                );
+            }
         }
         let mut activated = portal.receive_activated().await?;
         while let Some(a) = activated.next().await {
@@ -281,7 +317,8 @@ mod x11 {
     use x11rb::protocol::xkb::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 
-    use super::{FALLBACK_HINT, Fallback, Hotkey, Trigger};
+    use super::{FALLBACK_HINT, Fallback, Hotkey, SharedInfo, Trigger, set_info};
+    use revry_core::ipc::HotkeyBackend;
 
     /// Turns the key events into one trigger for each physical press.
     #[derive(Default)]
@@ -301,13 +338,14 @@ mod x11 {
         }
     }
 
-    pub fn spawn(hotkey: Hotkey, trigger: Trigger, fallback: Fallback) {
+    pub fn spawn(hotkey: Hotkey, trigger: Trigger, info: SharedInfo, fallback: Fallback) {
         let r = std::thread::Builder::new()
             .name("revry-hotkey-x11".into())
             .spawn(move || {
-                if let Err(e) = run(&hotkey, &trigger) {
+                if let Err(e) = run(&hotkey, &trigger, &info) {
                     log::warn!("hotkey x11: {e}; {FALLBACK_HINT}");
                 }
+                set_info(&info, HotkeyBackend::None, None);
                 fallback();
             });
         if let Err(e) = r {
@@ -315,7 +353,11 @@ mod x11 {
         }
     }
 
-    fn run(hotkey: &Hotkey, trigger: &Trigger) -> Result<(), Box<dyn std::error::Error>> {
+    fn run(
+        hotkey: &Hotkey,
+        trigger: &Trigger,
+        info: &SharedInfo,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (conn, screen) = x11rb::connect(None)?;
         // Without this, the server sends a KeyRelease and a KeyPress for
         // each auto-repeat, and a held key would save many clips.
@@ -375,6 +417,7 @@ mod x11 {
             .check()?;
         }
         log::info!("hotkey x11: grabbed {}", hotkey.portal_trigger());
+        set_info(info, HotkeyBackend::X11, Some(hotkey.label()));
         let mut filter = PressFilter::default();
         loop {
             match conn.wait_for_event()? {
@@ -390,13 +433,14 @@ mod x11 {
 mod evdev {
     use std::io::Read;
 
-    use super::{FALLBACK_HINT, Hotkey, Mods, Trigger};
+    use super::{FALLBACK_HINT, Hotkey, Mods, SharedInfo, Trigger, set_info};
+    use revry_core::ipc::HotkeyBackend;
 
     const EV_KEY: u16 = 1;
     /// `struct input_event`: timeval, then type, code, value.
     const EVENT_SIZE: usize = std::mem::size_of::<libc::timeval>() + 8;
 
-    pub fn spawn(hotkey: Hotkey, trigger: Trigger) {
+    pub fn spawn(hotkey: Hotkey, trigger: Trigger, info: SharedInfo) {
         let Some(code) = hotkey.evdev_code() else {
             log::warn!("hotkey evdev: no key code for {}", hotkey.key);
             return;
@@ -429,6 +473,7 @@ mod evdev {
             );
         } else {
             log::info!("hotkey evdev: reading {opened} devices");
+            set_info(&info, HotkeyBackend::Evdev, Some(hotkey.label()));
         }
     }
 
@@ -507,6 +552,15 @@ mod tests {
         assert!(!f.press());
         f.release();
         assert!(f.press());
+    }
+
+    #[test]
+    fn label_is_the_key_text() {
+        assert_eq!(Hotkey::parse("alt+f10").unwrap().label(), "Alt+F10");
+        assert_eq!(
+            Hotkey::parse("shift+ctrl+s").unwrap().label(),
+            "Ctrl+Shift+S"
+        );
     }
 
     #[test]

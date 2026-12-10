@@ -17,9 +17,17 @@ case "$1 $2" in
   ;;
 "config delete")
   echo "$*" >>"$log"
+  # Remove the [name] section, like real rclone.
+  awk -v n="$3" '$0 == "[" n "]" { skip = 1; next } /^\[/ { skip = 0 } !skip' "$cfg" >"$cfg.tmp" &&
+    mv "$cfg.tmp" "$cfg"
+  ;;
+listremotes*)
+  echo "listremotes" >>"$log"
+  sed -n 's/^\[\(.*\)\]$/\1:/p' "$cfg"
   ;;
 "config create")
   echo "$*" >>"$log"
+  printf '[%s]\ntype = %s\n' "$3" "$4" >>"$cfg"
   case "$4" in
   drive|dropbox|onedrive)
     cat <<JSON
@@ -74,6 +82,19 @@ JSON
     ;;
   esac
   echo "copyto $3" >>"$log"
+  echo "pid $$" >>"$log"
+  case "$2" in
+  *slow*)
+    # Report slowly for about 6 s, so a test can cancel.
+    i=1
+    while [ "$i" -le 20 ]; do
+      echo "{\"level\":\"info\",\"msg\":\"stats\",\"stats\":{\"bytes\":$((i * 50)),\"totalBytes\":1000,\"speed\":100.0,\"eta\":1}}" >&2
+      sleep 0.3
+      i=$((i + 1))
+    done
+    exit 0
+    ;;
+  esac
   echo '{"level":"info","msg":"start","source":"x"}' >&2
   echo '{"level":"info","msg":"stats","stats":{"bytes":500,"totalBytes":1000,"speed":250.5,"eta":2}}' >&2
   echo '{"level":"info","msg":"stats","stats":{"bytes":1000,"totalBytes":1000,"speed":300.0,"eta":null}}' >&2

@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::CloudError;
+use crate::nas::NasKind;
+use crate::oauth::OAuthProvider;
 
 /// Path of the Revry-owned rclone config: `$XDG_CONFIG_HOME/revry/rclone.conf`.
 pub fn config_path() -> PathBuf {
@@ -157,6 +159,33 @@ impl Rclone {
         Ok(s.to_string())
     }
 
+    /// Names of the remotes in the Revry config, sorted, without the trailing `:`.
+    pub fn list_remotes(&self) -> Result<Vec<String>, CloudError> {
+        let o = self.run(
+            &["listremotes"],
+            None,
+            self.command_timeout,
+            "rclone listremotes",
+        )?;
+        if o.code != Some(0) {
+            return Err(rclone_error(&o));
+        }
+        let mut names: Vec<String> = o
+            .stdout
+            .lines()
+            .map(|l| l.trim().trim_end_matches(':'))
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Remove a remote from the Revry config. A missing remote is not an error.
+    pub fn remove_remote(&self, name: &str) -> Result<(), CloudError> {
+        self.delete_remote(name)
+    }
+
     /// Delete a remote. A missing remote is not an error.
     pub(crate) fn delete_remote(&self, name: &str) -> Result<(), CloudError> {
         let o = self.run(
@@ -171,6 +200,20 @@ impl Rclone {
             Err(rclone_error(&o))
         }
     }
+}
+
+/// The name to show for a Revry remote, such as "Google Drive" for `revry_drive`.
+/// Any other name stays as it is.
+pub fn remote_label(name: &str) -> String {
+    let oauth = OAuthProvider::ALL
+        .iter()
+        .find(|p| p.remote_name() == name)
+        .map(|p| p.label());
+    let nas = NasKind::ALL
+        .iter()
+        .find(|k| k.remote_name() == name)
+        .map(|k| k.label());
+    oauth.or(nas).unwrap_or(name).to_string()
 }
 
 pub(crate) fn rclone_error(o: &Output) -> CloudError {

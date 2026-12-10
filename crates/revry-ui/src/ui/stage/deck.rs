@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use gpui_kit::TestSupportExt;
-use gpui_kit::base::spring;
 use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::slider::Slider;
@@ -13,17 +12,17 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Div, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, RenderOnce,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, relative,
-    transparent_black,
+    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    StyledImage, canvas, div, img, relative,
 };
 
 use super::{Load, Stage, reveal, tick_steps};
 use crate::assets::{VOLUME_ON, VOLUME_X};
 use crate::edit::{self, Format, Handle};
 use crate::library::{format_duration, format_timecode};
-use crate::tokens::{DIM_OUTSIDE, HANDLE_HOVER, Look, Motion, size, space, text};
+use crate::tokens::{DIM_OUTSIDE, HANDLE_HOVER, Look, size, space, text};
+use crate::ui::widgets::{SlideMark, choice};
 
 /// The tabs of the deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +84,7 @@ impl Stage {
             .child(tab("tab-trim", "Video & Trim", "Ctrl+1", DeckTab::Trim))
             .child(tab("tab-audio", "Audio", "Ctrl+2", DeckTab::Audio))
             .child(SlideMark {
-                id: "tab-line",
+                id: "tab-line".into(),
                 at: self.tab as usize,
                 count: 2,
                 mark: div().bottom_0().h(size::TAB_LINE).bg(look.c(|p| p.text)),
@@ -155,7 +154,7 @@ impl Stage {
             .child(
                 // The thumb sits behind the segments, inside the padding.
                 div().absolute().inset(space::XXS).child(SlideMark {
-                    id: "format-thumb",
+                    id: "format-thumb".into(),
                     at: format.map_or(0, |f| f as usize),
                     count: 2,
                     mark: div()
@@ -562,48 +561,5 @@ impl Stage {
             ("audio-lanes", self.editor_seq as usize),
             cx,
         )
-    }
-}
-
-/// Style a button as one choice of a set (a deck tab, a segment): no fill
-/// of its own, main text when selected, muted text otherwise. The set
-/// draws its selection mark (`SlideMark`) behind or under it. A disabled
-/// choice keeps the kit disabled colours.
-fn choice(button: Button, selected: bool, disabled: bool, look: &Look) -> Button {
-    button
-        .ghost()
-        .selected(selected)
-        .bg(transparent_black())
-        .when(!disabled, |b| {
-            b.text_color(if selected {
-                look.c(|p| p.text)
-            } else {
-                look.c(|p| p.text_muted)
-            })
-        })
-}
-
-/// The selection mark of a set of equal-width choices: the deck tab
-/// underline or the thumb of a segmented control. It slides to choice
-/// `at` with the Slide spring; with reduced motion it moves at once. Place
-/// it in a `relative` parent as wide as the choices.
-#[derive(IntoElement)]
-struct SlideMark {
-    id: &'static str,
-    at: usize,
-    count: usize,
-    /// The mark without its horizontal place and width.
-    mark: Div,
-}
-
-impl RenderOnce for SlideMark {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let share = 1.0 / self.count.max(1) as f32;
-        let at = spring(self.id, self.at as f32, Motion::slide_spring(), window, cx);
-        self.mark
-            .absolute()
-            .bottom_0()
-            .left(relative(at * share))
-            .w(relative(share))
     }
 }

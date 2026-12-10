@@ -1,11 +1,12 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use revry_cloud::{
     CloudError, NasForm, NasKind, NasSecret, OAuthCredentials, OAuthProvider, Progress, Question,
-    Rclone, parse_progress_line,
+    Rclone, parse_progress_line, remote_label,
 };
 
 fn fake() -> PathBuf {
@@ -206,8 +207,14 @@ fn upload_reports_progress() {
     let file = d.path().join("clip.mkv");
     fs::write(&file, b"x").unwrap();
     let mut seen: Vec<Progress> = Vec::new();
-    rc.upload(&file, "revry_dropbox", "/Revry/", &mut |p| seen.push(p))
-        .unwrap();
+    rc.upload(
+        &file,
+        "revry_dropbox",
+        "/Revry/",
+        &mut |p| seen.push(p),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[0].percent(), 50);
     assert_eq!(seen[0].eta_secs, Some(2));
@@ -221,7 +228,9 @@ fn upload_failure_reports_rclone_error() {
     let (d, rc) = setup();
     let file = d.path().join("fail.mkv");
     fs::write(&file, b"x").unwrap();
-    let err = rc.upload(&file, "r", "", &mut |_| {}).unwrap_err();
+    let err = rc
+        .upload(&file, "r", "", &mut |_| {}, &AtomicBool::new(false))
+        .unwrap_err();
     assert!(err.to_string().contains("permission denied"));
 }
 
@@ -235,4 +244,73 @@ fn progress_line_parsing() {
     assert_eq!(p.eta_secs, None);
     let z = parse_progress_line(r#"{"stats":{"bytes":0,"totalBytes":0}}"#).unwrap();
     assert_eq!(z.percent(), 0);
+}
+
+#[test]
+fn remotes_list_add_and_remove() {
+    let (_d, rc) = setup();
+    assert!(rc.list_remotes().unwrap().is_empty());
+    rc.connect_oauth(
+        OAuthProvider::Dropbox,
+        &OAuthCredentials::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    rc.add_nas(&NasForm {
+        kind: NasKind::Sftp,
+        host: "nas.local".into(),
+        user: "me".into(),
+        secret: NasSecret::Password("pw".into()),
+        path: "/clips".into(),
+    })
+    .unwrap();
+    assert_eq!(rc.list_remotes().unwrap(), ["revry_dropbox", "revry_sftp"]);
+    rc.remove_remote("revry_dropbox").unwrap();
+    assert_eq!(rc.list_remotes().unwrap(), ["revry_sftp"]);
+}
+
+#[test]
+fn upload_cancel_kills_the_child() {
+    let (d, rc) = setup();
+    let file = d.path().join("slow.mkv");
+    fs::write(&file, b"x").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut seen = 0;
+    let start = Instant::now();
+    let err = rc
+        .upload(
+            &file,
+            "r",
+            "",
+            &mut |_| {
+                seen += 1;
+                cancel.store(true, Ordering::Relaxed);
+            },
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, CloudError::Cancelled));
+    assert_eq!(err.to_string(), "upload cancelled");
+    assert!(seen >= 1);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let log = calls(&d);
+    let pid = log
+        .lines()
+        .find_map(|l| l.strip_prefix("pid "))
+        .expect("fake rclone logged its pid");
+    assert!(!Path::new("/proc").join(pid).exists());
+}
+
+#[test]
+fn remote_labels() {
+    assert_eq!(remote_label("revry_drive"), "Google Drive");
+    assert_eq!(remote_label("revry_dropbox"), "Dropbox");
+    assert_eq!(remote_label("revry_onedrive"), "OneDrive");
+    assert_eq!(remote_label("revry_sftp"), "SFTP");
+    assert_eq!(remote_label("revry_webdav"), "WebDAV");
+    assert_eq!(remote_label("revry_smb"), "SMB");
+    assert_eq!(remote_label("revry_s3"), "S3");
+    assert_eq!(remote_label("mine"), "mine");
+    assert_eq!(OAuthProvider::OneDrive.label(), "OneDrive");
+    assert_eq!(NasKind::ALL.len(), 4);
 }

@@ -20,6 +20,12 @@ pub enum Request {
     Pause,
     Resume,
     Shutdown,
+    /// Ask for the GPU, the profiles and the hotkey. The daemon answers
+    /// `Response::Info`.
+    Info,
+    /// The daemon answers `Ok`, stops, and starts itself again with the
+    /// same arguments. It reads `config.toml` again.
+    Restart,
     /// Shrink a clip file to at most `target_mb` MB. The daemon answers
     /// when the job ends.
     Shrink {
@@ -47,11 +53,53 @@ pub struct StatusInfo {
     pub drops: u64,
 }
 
+/// Which hotkey backend runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotkeyBackend {
+    /// No backend is bound.
+    #[default]
+    None,
+    Portal,
+    X11,
+    Evdev,
+}
+
+/// The save-clip hotkey state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyInfo {
+    pub backend: HotkeyBackend,
+    /// The key that is bound now, as the backend describes it (the portal
+    /// `trigger_description`, else the config key such as `Alt+F10`).
+    /// `None` until a backend binds.
+    pub trigger: Option<String>,
+}
+
+/// What `Request::Info` reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    /// The selected GPU as a PCI id `vendor:device` (lower-case hex).
+    /// `None`: no GPU found, or `--synthetic`.
+    pub gpu: Option<String>,
+    pub vendor: Option<crate::profile::Vendor>,
+    /// The profile the probe picks, with the probed B-frame limit. The
+    /// config `profile` key and the `[encode]` overrides do not apply.
+    pub recommended: Option<crate::profile::GpuProfile>,
+    /// The profile the recorder uses now: config key and `[encode]`
+    /// overrides applied, B-frames clamped.
+    pub active: Option<crate::profile::GpuProfile>,
+    /// Why no profile resolved, if so.
+    pub profile_error: Option<String>,
+    pub hotkey: HotkeyInfo,
+}
+
 /// The daemon answer to a `Request`.
+// `Info` is rare and one value at a time, so a box would only add noise.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Ok,
     Status(StatusInfo),
+    Info(DaemonInfo),
     /// The saved clip file.
     Clip(PathBuf),
     /// The shrunk file, next to the input.
@@ -127,6 +175,8 @@ mod tests {
             Request::Pause,
             Request::Resume,
             Request::Shutdown,
+            Request::Info,
+            Request::Restart,
             Request::Shrink {
                 input: PathBuf::from("/tmp/a.mkv"),
                 target_mb: 10,
@@ -149,6 +199,23 @@ mod tests {
         write_frame(&mut buf, &resp).unwrap();
         let got: Response = read_frame(&mut Cursor::new(&buf)).unwrap();
         assert_eq!(got, resp);
+        let info = Response::Info(DaemonInfo {
+            gpu: Some("10de:2684".into()),
+            vendor: Some(crate::profile::Vendor::Nvidia),
+            recommended: None,
+            active: None,
+            profile_error: Some("none".into()),
+            hotkey: HotkeyInfo {
+                backend: HotkeyBackend::Portal,
+                trigger: Some("Alt+F10".into()),
+            },
+        });
+        buf.clear();
+        write_frame(&mut buf, &info).unwrap();
+        assert_eq!(
+            read_frame::<_, Response>(&mut Cursor::new(&buf)).unwrap(),
+            info
+        );
         let clip = Response::Clip(PathBuf::from("/tmp/Revry_x.mkv"));
         buf.clear();
         write_frame(&mut buf, &clip).unwrap();

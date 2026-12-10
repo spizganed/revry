@@ -32,7 +32,7 @@ pub struct Architecture {
 }
 
 /// The `[recommended]` table of a profile.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recommended {
     pub codec: String,
@@ -60,7 +60,7 @@ pub struct Recommended {
 }
 
 /// One GPU profile file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GpuProfile {
     pub architecture: Architecture,

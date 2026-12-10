@@ -264,7 +264,7 @@ impl SaveBlock {
         match self {
             Self::Loading => "The clip is still opening.",
             Self::Failed => "The clip cannot be read.",
-            Self::Busy => "Wait until the current save or shrink ends.",
+            Self::Busy => "Wait until the current save, shrink or upload ends.",
             Self::EmptyRange => "In and Out are at the same time. Move Out to the right of In.",
             Self::NoChange => {
                 "Nothing to save yet. Set In and Out (I, O), or change a track in Audio."
