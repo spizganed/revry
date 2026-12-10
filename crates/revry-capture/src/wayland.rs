@@ -432,6 +432,10 @@ fn capture_thread(
         })
     };
     let channel = (cmd_tx, cmd_rx);
+    // `run_stream` drops its sender when it returns, and the consumer sees
+    // the closed channel at once. Keep one sender until the error is stored,
+    // so the consumer finds the cause (`ShareEnded`).
+    let keep_open = frames.clone();
     if let Err(e) = run_stream((fd, node_id), fps, frames, diag, dmabuf, channel, &ready) {
         // Before connect, `start` waits for the error. After connect, the
         // receiver is gone: store the error for the owner.
@@ -439,6 +443,7 @@ fn capture_thread(
             report_error(&error, e);
         }
     }
+    drop(keep_open);
     watch.abort();
     if let Err(e) = rt.block_on(session.close()) {
         log::debug!("portal session close failed: {e}");
