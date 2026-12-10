@@ -15,6 +15,4 @@ toml_edit.workspace = true
 postcard.workspace = true
 libc.workspace = true
 jiff.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

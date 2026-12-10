@@ -291,16 +291,18 @@ impl Config {
             .map_err(|e: toml_edit::TomlError| write_err(io::Error::other(e)))?;
         merge(doc.as_table_mut(), new.as_table(), "");
 
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        if let Some(dir) = dir {
-            std::fs::create_dir_all(dir).map_err(write_err)?;
-        }
-        let tmp = path.with_extension(format!("toml.tmp{}", std::process::id()));
-        std::fs::write(&tmp, doc.to_string()).map_err(write_err)?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            write_err(e)
-        })
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir).map_err(write_err)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".config.toml.")
+            .tempfile_in(dir)
+            .map_err(write_err)?;
+        io::Write::write_all(&mut tmp, doc.to_string().as_bytes()).map_err(write_err)?;
+        tmp.persist(path).map_err(|e| write_err(e.error))?;
+        Ok(())
     }
 
     /// `save_dir` with `~` expanded to `home`.
@@ -799,5 +801,35 @@ mod tests {
             .collect();
         let unique: std::collections::HashSet<_> = paths.iter().collect();
         assert_eq!(unique.len(), paths.len());
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_collide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..5 {
+                        let cfg = Config {
+                            buffer_seconds: Some(30 + i + j),
+                            ..Config::default()
+                        };
+                        cfg.save(&p).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.buffer_seconds.is_some());
+        let entries: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec!["config.toml"]);
     }
 }

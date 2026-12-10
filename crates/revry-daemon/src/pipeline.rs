@@ -89,6 +89,8 @@ pub struct PipelineSpec {
     pub source: Source,
     /// Zero-based monitor index from `capture.monitor`. `None`: active.
     pub monitor: Option<usize>,
+    /// Allowlist app names from `capture.apps`, used as Wayland focus fallback.
+    pub allowlist_apps: Vec<String>,
 }
 
 /// Why a pipeline did not start.
@@ -119,7 +121,7 @@ impl From<CaptureError> for StartError {
             CaptureError::Portal(m) if m.contains("was cancelled") => {
                 Self::Cancelled(e.to_string())
             }
-            CaptureError::ShareEnded => Self::Cancelled(e.to_string()),
+            CaptureError::NoStream | CaptureError::ShareEnded => Self::Cancelled(e.to_string()),
             _ => Self::Failed(e.to_string()),
         }
     }
@@ -330,9 +332,13 @@ impl Pipeline {
                 cap.start(frame_tx, cancel)?;
                 log::info!("capture: {:?} backend", cap.kind());
                 p.capture = Some(Arc::new(Mutex::new(cap)));
-                let (routing, f) = (spec.routing.clone(), Arc::clone(&flags));
+                let (routing, apps, f) = (
+                    spec.routing.clone(),
+                    spec.allowlist_apps.clone(),
+                    Arc::clone(&flags),
+                );
                 p.spawn("revry-audio-run", move || {
-                    audio_capture(&routing, &chunk_tx, &f)
+                    audio_capture(&routing, &apps, &chunk_tx, &f)
                 })?;
                 spec.profile.recommended.fps
             }
@@ -875,20 +881,39 @@ fn video_loop(
 const AUDIO_PROVEN: Duration = Duration::from_secs(10);
 /// How often the audio thread looks at the stop flag and the capture.
 const AUDIO_POLL: Duration = Duration::from_millis(100);
+/// How often the audio thread checks the focused app.
+const FOCUS_POLL: Duration = Duration::from_millis(500);
 
 /// Runs the PipeWire audio capture until the pipeline stops. A failed
 /// start (PipeWire is not up yet at login) or a capture that stops by
 /// itself starts again after the [`Backoff`] delay. Until then the tracks
 /// stay silent.
-fn audio_capture(routing: &RoutingRules, chunks: &SyncSender<AudioChunk>, flags: &Flags) {
+fn audio_capture(
+    routing: &RoutingRules,
+    allowlist_apps: &[String],
+    chunks: &SyncSender<AudioChunk>,
+    flags: &Flags,
+) {
     let stopped = || flags.stop.load(Ordering::Relaxed);
     let mut backoff = Backoff::default();
+    let mut focus = crate::focus::FocusTracker::new(allowlist_apps.to_vec());
     while !stopped() {
         if backoff.ready(Instant::now()) {
             match AudioCapture::start(routing.clone(), chunks.clone()) {
                 Ok(capture) => {
                     let started = Instant::now();
+                    let _ = focus.poll();
+                    if let Some(app) = focus.current() {
+                        capture.set_focus(Some(app));
+                    }
+                    let mut last_focus = Instant::now();
                     while !stopped() && capture.is_running() {
+                        if last_focus.elapsed() >= FOCUS_POLL {
+                            last_focus = Instant::now();
+                            if let Some(app) = focus.poll() {
+                                capture.set_focus(app);
+                            }
+                        }
                         std::thread::sleep(AUDIO_POLL);
                     }
                     if stopped() {
@@ -1165,5 +1190,21 @@ mod tests {
         }
         assert_eq!(calls, vec![0]);
         assert_eq!(l.suppressed, 4);
+    }
+
+    #[test]
+    fn start_error_treats_no_stream_as_cancelled() {
+        assert!(matches!(
+            StartError::from(CaptureError::NoStream),
+            StartError::Cancelled(_)
+        ));
+        assert!(matches!(
+            StartError::from(CaptureError::Portal("Portal request was cancelled".into())),
+            StartError::Cancelled(_)
+        ));
+        assert!(matches!(
+            StartError::from(CaptureError::Portal("other portal error".into())),
+            StartError::Failed(_)
+        ));
     }
 }

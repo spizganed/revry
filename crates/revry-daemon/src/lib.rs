@@ -5,6 +5,7 @@ pub mod allowlist;
 pub mod backoff;
 pub mod convert;
 pub mod cue;
+pub mod focus;
 pub mod hotkey;
 pub mod logger;
 pub mod monitor;
@@ -12,7 +13,9 @@ pub mod pipeline;
 pub mod shrink_job;
 pub mod tray;
 
+use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,9 +43,33 @@ const CLIENT_IDLE: Duration = Duration::from_secs(30);
 /// The longest time that one answer may wait for a client that does not
 /// read.
 const CLIENT_WRITE: Duration = Duration::from_secs(10);
-/// The running binary. It stays valid after a package upgrade replaced
-/// the file, unlike `current_exe` ("... (deleted)").
+/// Fallback path for the running binary when no file exists on disk.
 pub const SELF_EXE: &str = "/proc/self/exe";
+
+/// Return the on-disk binary path for `exe` (stripping Linux's `" (deleted)"`
+/// suffix when that file exists), or [`SELF_EXE`] when no file is on disk.
+///
+/// Inside an AppImage, `current_exe` points to the mounted `revry-daemon`
+/// binary; the `.AppImage` entry point runs the `revry` CLI (see
+/// `packaging/linux/Packager.toml`), so `APPIMAGE` is not exec'd directly.
+pub fn resolve_exe(exe: Option<&Path>) -> PathBuf {
+    if let Some(path) = exe {
+        let bytes = path.as_os_str().as_bytes();
+        let candidate = match bytes.strip_suffix(b" (deleted)") {
+            Some(stripped) => PathBuf::from(OsString::from_vec(stripped.to_vec())),
+            None => path.to_path_buf(),
+        };
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(SELF_EXE)
+}
+
+/// The daemon binary on disk, or [`SELF_EXE`] when missing.
+pub fn self_exe() -> PathBuf {
+    resolve_exe(std::env::current_exe().ok().as_deref())
+}
 /// Shutdown waits this long for Shrink jobs to clean up.
 const JOB_WAIT: Duration = Duration::from_secs(30);
 /// A new pipeline must hold this many seconds (at most) before the start
@@ -169,8 +196,17 @@ pub fn pipeline_spec(opts: &Options) -> (Result<PipelineSpec, String>, DaemonInf
             .or(opts.config.buffer_seconds)
             .unwrap_or(profile.recommended.buffer_seconds)
             .max(1);
+        let allowlist_apps = match &opts.config.capture {
+            CaptureMode::Allowlist { apps } => apps.clone(),
+            _ => Vec::new(),
+        };
         let routing = RoutingRules {
             split: opts.config.audio_split,
+            game: allowlist_apps
+                .iter()
+                .map(|a| focus::normalize_app_name(a))
+                .filter(|a| !a.is_empty())
+                .collect(),
             ..RoutingRules::default()
         };
         PipelineSpec {
@@ -184,6 +220,7 @@ pub fn pipeline_spec(opts: &Options) -> (Result<PipelineSpec, String>, DaemonInf
                 CaptureMode::Desktop { monitor } => monitor::parse_index(monitor),
                 _ => None,
             },
+            allowlist_apps,
         }
     });
     (spec, info)
@@ -242,6 +279,16 @@ impl Inner {
             .as_ref()
             .filter(|r| now.saturating_duration_since(r.at) <= max_age)
             .map(|r| &r.handle)
+    }
+
+    /// Update the retained timestamp once the pipeline finishes stopping so
+    /// thread-join latency does not count against `max_age`.
+    fn refresh_retained(&mut self, h: &BufferHandle, now: Instant) {
+        if let Some(r) = &mut self.retained
+            && Arc::ptr_eq(&r.handle.buffer, &h.buffer)
+        {
+            r.at = now;
+        }
     }
 
     /// Call at each reconcile. When the live buffer holds `proven_seconds`
@@ -428,8 +475,9 @@ impl Daemon {
                 log::warn!("buffer: pipeline failed; next try in {} s", delay.as_secs());
             }
             drop(g);
-            drop(p.stop());
+            let stopped = p.stop();
             g = lock(&self.inner);
+            g.refresh_retained(&stopped, Instant::now());
         }
         let should_run = !g.paused && g.wanted && !g.halted && !self.stop.load(Ordering::Relaxed);
         match (&g.pipeline, should_run) {
@@ -468,7 +516,8 @@ impl Daemon {
                 g.old_drops += p.drops();
                 g.retain(p.handle(), Instant::now(), self.max_age());
                 drop(g);
-                drop(p.stop());
+                let stopped = p.stop();
+                lock(&self.inner).refresh_retained(&stopped, Instant::now());
                 log::info!("buffer: stopped");
             }
             _ => {}
@@ -581,10 +630,7 @@ impl Daemon {
         let _job = self.begin_job().ok_or("the daemon is stopping")?;
         let output = reserve_shrunk_path(input, target_mb)
             .map_err(|e| format!("cannot create the output file: {e}"))?;
-        let exe = self
-            .job_exe
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(SELF_EXE));
+        let exe = self.job_exe.clone().unwrap_or_else(self_exe);
         let job = shrink_job::JobSpec {
             input: input.to_path_buf(),
             output: output.clone(),
@@ -886,6 +932,17 @@ fn serve_client(mut stream: UnixStream, daemon: &Daemon, idle: Duration) -> io::
                 return Err(e);
             }
         };
+        if matches!(req, Request::Shutdown | Request::Restart) {
+            if matches!(req, Request::Restart) {
+                daemon.restart.store(true, Ordering::Relaxed);
+            }
+            // Write the reply before triggering stop so `serve` does not exit
+            // or exec before the client receives `Response::Ok`.
+            let res = ipc::write_frame(&mut stream, &Response::Ok);
+            let _ = io::Write::flush(&mut stream);
+            daemon.request_stop();
+            return res;
+        }
         let resp = daemon.handle_request_from(&req, &|| client_gone(&stream));
         ipc::write_frame(&mut stream, &resp)?;
     }
@@ -1196,5 +1253,77 @@ mod tests {
         let b = reserve_shrunk_path(&input, 10).unwrap();
         assert_eq!(a.file_name().unwrap(), "a_10mb.mp4");
         assert_eq!(b.file_name().unwrap(), "a_10mb_2.mp4");
+    }
+
+    #[test]
+    fn resolve_exe_prefers_on_disk_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("revry-daemon");
+        std::fs::write(&bin, b"new").unwrap();
+        assert_eq!(resolve_exe(Some(&bin)), bin);
+
+        let deleted = PathBuf::from(format!("{} (deleted)", bin.display()));
+        assert_eq!(resolve_exe(Some(&deleted)), bin);
+
+        let missing = tmp.path().join("gone (deleted)");
+        assert_eq!(resolve_exe(Some(&missing)), PathBuf::from(SELF_EXE));
+        assert_eq!(resolve_exe(None), PathBuf::from(SELF_EXE));
+    }
+
+    #[test]
+    fn shutdown_and_restart_reply_before_serve_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, req) in [Request::Shutdown, Request::Restart]
+            .into_iter()
+            .cycle()
+            .take(10)
+            .enumerate()
+        {
+            let sock = tmp.path().join(format!("s{i}.sock"));
+            let listener = bind(&sock).unwrap();
+            let d = synthetic_daemon(Config {
+                capture: CaptureMode::Manual,
+                ..Config::default()
+            });
+            let server = {
+                let d = Arc::clone(&d);
+                std::thread::spawn(move || serve(&listener, &d))
+            };
+            let mut client = UnixStream::connect(&sock).unwrap();
+            ipc::write_frame(&mut client, &req).unwrap();
+            let resp: Response = ipc::read_frame(&mut client).unwrap();
+            assert_eq!(resp, Response::Ok);
+            server.join().unwrap();
+            assert_eq!(d.restart_requested(), matches!(req, Request::Restart));
+        }
+    }
+
+    #[test]
+    fn refresh_retained_extends_freshness_after_stop() {
+        let buf = Arc::new(revry_encode::ReplayBuffer::new(3, 0));
+        buf.push(revry_encode::EncodedPacket {
+            stream_index: 0,
+            pts: 0,
+            dts: 0,
+            duration: 1_000_000,
+            keyframe: true,
+            data: vec![1u8; 8].into(),
+        });
+        let handle = BufferHandle::new(buf, vec![None]);
+        let t0 = Instant::now();
+        let max_age = Duration::from_secs(3);
+        let mut inner = Inner::default();
+        inner.retain(&handle, t0, max_age);
+        assert!(
+            inner
+                .fresh_retained(t0 + Duration::from_secs(4), max_age)
+                .is_none()
+        );
+        inner.refresh_retained(&handle, t0 + Duration::from_secs(4));
+        assert!(
+            inner
+                .fresh_retained(t0 + Duration::from_secs(5), max_age)
+                .is_some()
+        );
     }
 }

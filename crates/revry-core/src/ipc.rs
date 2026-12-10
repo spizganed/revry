@@ -4,7 +4,7 @@
 //! `postcard` payload.
 
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -164,16 +164,49 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-/// Create the parent directory of `socket` with mode 0700.
+/// Create the parent directory of `socket` with mode 0700. Rejects
+/// symlinks, non-directories, and directories owned by another user.
 pub fn prepare_socket_dir(socket: &Path) -> io::Result<()> {
-    let Some(dir) = socket.parent() else {
+    let Some(dir) = socket.parent().filter(|d| !d.as_os_str().is_empty()) else {
         return Ok(());
     };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is not a directory", dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    // Open without following symlinks so owner check and chmod hit one inode.
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let meta = fd.metadata()?;
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    check_dir_owner(meta.uid(), uid, dir)?;
+    fd.set_permissions(std::fs::Permissions::from_mode(0o700))
+}
+
+fn check_dir_owner(owner_uid: u32, expected_uid: u32, dir: &Path) -> io::Result<()> {
+    if owner_uid != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not owned by uid {expected_uid}", dir.display()),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -283,5 +316,23 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn prepare_socket_dir_rejects_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("revry");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = prepare_socket_dir(&link.join("daemon.sock")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn prepare_socket_dir_rejects_foreign_owner() {
+        let err = check_dir_owner(9999, 1000, Path::new("/tmp/revry-1000")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(check_dir_owner(1000, 1000, Path::new("/tmp/revry-1000")).is_ok());
     }
 }

@@ -63,6 +63,8 @@ pub enum CaptureError {
     NoBackend(&'static str),
     /// The ScreenCast portal failed or the user cancelled the dialog.
     Portal(String),
+    /// The ScreenCast portal returned a response with no stream.
+    NoStream,
     /// PipeWire failed.
     PipeWire(String),
     /// The X server failed.
@@ -82,6 +84,7 @@ impl fmt::Display for CaptureError {
         match self {
             Self::NoBackend(why) => write!(f, "no capture backend: {why}"),
             Self::Portal(e) => write!(f, "ScreenCast portal: {e}"),
+            Self::NoStream => write!(f, "ScreenCast portal: portal returned no stream"),
             Self::PipeWire(e) => write!(f, "PipeWire: {e}"),
             Self::X11(e) => write!(f, "X11: {e}"),
             Self::ShareEnded => write!(f, "the screen share was stopped"),

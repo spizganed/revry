@@ -220,6 +220,7 @@ async fn select_and_start(
         .start(session, None, Default::default())
         .await?
         .response()?;
+    let stream = streams.streams().first().ok_or(CaptureError::NoStream)?;
     // Each start returns a new token. Store it at once, with no await
     // before: a cancel can stop this function only at an await. Never log
     // the token.
@@ -228,10 +229,6 @@ async fn select_and_start(
     {
         log::warn!("cannot store the portal restore token: {e}");
     }
-    let stream = streams
-        .streams()
-        .first()
-        .ok_or_else(|| CaptureError::Portal("portal returned no stream".into()))?;
     let node_id = stream.pipe_wire_node_id();
     log::info!(
         "portal stream: node {node_id}, size {:?}, cursor {cursor:?}",

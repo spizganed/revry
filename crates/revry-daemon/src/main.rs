@@ -87,10 +87,10 @@ fn main() -> ExitCode {
     log::info!("stopped");
     if daemon.restart_requested() {
         // Same PID, so a service manager keeps supervising the daemon.
-        // `/proc/self/exe` still works after an upgrade replaced the file.
+        // Prefer the on-disk binary so a self-update runs the new version.
         use std::os::unix::process::CommandExt;
         let mut args = std::env::args_os();
-        let mut cmd = std::process::Command::new(revry_daemon::SELF_EXE);
+        let mut cmd = std::process::Command::new(revry_daemon::self_exe());
         if let Some(arg0) = args.next() {
             cmd.arg0(arg0);
         }
