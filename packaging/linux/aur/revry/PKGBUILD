@@ -1,0 +1,40 @@
+# Maintainer: Revry contributors
+# A source build of the release: Arch moves to new FFmpeg majors faster
+# than the prebuilt binaries (built on Ubuntu with FFmpeg 8) can follow.
+pkgname=revry
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Instant replay clips with hardware encoding'
+arch=('x86_64')
+url='https://github.com/spizganed/revry'
+license=('MIT')
+depends=('ffmpeg>=8' 'pipewire' 'libva' 'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal')
+makedepends=('rust>=1.100' 'clang' 'pkgconf')
+optdepends=('rclone: upload to cloud or NAS')
+conflicts=('revry-git')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# The release workflow writes the real sum (out/revry.PKGBUILD).
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen -p revry-cli -p revry-daemon -p revry-ui
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/revry "$pkgdir/usr/bin/revry"
+  install -Dm755 target/release/revry-daemon "$pkgdir/usr/bin/revry-daemon"
+  install -Dm755 target/release/revry-ui "$pkgdir/usr/bin/revry-ui"
+  for s in 16 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/hicolor/${s}x${s}.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/revry.png"
+  done
+  install -Dm644 packaging/linux/revry.desktop "$pkgdir/usr/share/applications/dev.revry.Revry.desktop"
+  install -Dm644 packaging/linux/revry-daemon.service "$pkgdir/usr/lib/systemd/user/revry-daemon.service"
+}

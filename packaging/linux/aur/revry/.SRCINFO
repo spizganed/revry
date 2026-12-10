@@ -1,10 +1,13 @@
-pkgbase = revry-bin
-	pkgdesc = Instant replay clips with hardware encoding (prebuilt release)
+pkgbase = revry
+	pkgdesc = Instant replay clips with hardware encoding
 	pkgver = 0.1.0
 	pkgrel = 1
 	url = https://github.com/spizganed/revry
 	arch = x86_64
 	license = MIT
+	makedepends = rust>=1.100
+	makedepends = clang
+	makedepends = pkgconf
 	depends = ffmpeg>=8
 	depends = pipewire
 	depends = libva
@@ -12,10 +15,8 @@ pkgbase = revry-bin
 	depends = libxkbcommon-x11
 	depends = xdg-desktop-portal
 	optdepends = rclone: upload to cloud or NAS
-	provides = revry
-	conflicts = revry
 	conflicts = revry-git
-	source = revry-bin-0.1.0.tar.gz::https://github.com/spizganed/revry/releases/download/v0.1.0/revry-0.1.0-x86_64-linux.tar.gz
+	source = revry-0.1.0.tar.gz::https://github.com/spizganed/revry/archive/refs/tags/v0.1.0.tar.gz
 	sha256sums = SKIP
 
-pkgname = revry-bin
+pkgname = revry

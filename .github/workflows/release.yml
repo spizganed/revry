@@ -44,7 +44,7 @@ jobs:
         run: |
           cargo generate-rpm -p crates/revry-cli \
             --metadata-overwrite packaging/linux/rpm.toml#package.metadata.generate-rpm
-      - name: Package tarball (for the AUR revry-bin package)
+      - name: Package tarball
         run: |
           ver="${GITHUB_REF_NAME#v}"
           d="revry-$ver-x86_64-linux"
@@ -62,13 +62,14 @@ jobs:
           cp target/packager/*.AppImage "out/Revry-$ver-x86_64.AppImage"
           (cd out && sha256sum -- * > ../SHA256SUMS)
           mv SHA256SUMS out/
-      - name: Prepare AUR revry-bin PKGBUILD checksum
+      - name: Prepare the AUR revry PKGBUILD checksum
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          sum=$(sha256sum "out/revry-$ver-x86_64-linux.tar.gz" | awk '{print $1}')
+          curl -fsSL -o src.tar.gz "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v$ver.tar.gz"
+          sum=$(sha256sum src.tar.gz | awk '{print $1}')
           sed -e "s/^pkgver=.*/pkgver=$ver/" -e "s/^sha256sums=.*/sha256sums=('$sum')/" \
-            packaging/linux/aur/revry-bin/PKGBUILD > out/revry-bin.PKGBUILD
-          # Refresh .SRCINFO on an Arch host after copying out/revry-bin.PKGBUILD:
+            packaging/linux/aur/revry/PKGBUILD > out/revry.PKGBUILD
+          # Refresh .SRCINFO on an Arch host after copying out/revry.PKGBUILD:
           #   makepkg --printsrcinfo > .SRCINFO
       - name: Flatpak cargo-sources.json note
         run: |

@@ -10,7 +10,7 @@ depends=('ffmpeg>=8' 'pipewire' 'libva' 'libxkbcommon' 'libxkbcommon-x11' 'xdg-d
 makedepends=('git' 'rust>=1.100' 'clang' 'pkgconf')
 optdepends=('rclone: upload to cloud or NAS')
 provides=('revry')
-conflicts=('revry' 'revry-bin')
+conflicts=('revry')
 source=("$pkgname::git+$url.git")
 sha256sums=('SKIP')
 

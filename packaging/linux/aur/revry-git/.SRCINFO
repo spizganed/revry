@@ -18,7 +18,6 @@ pkgbase = revry-git
 	optdepends = rclone: upload to cloud or NAS
 	provides = revry
 	conflicts = revry
-	conflicts = revry-bin
 	source = revry-git::git+https://github.com/spizganed/revry.git
 	sha256sums = SKIP
 

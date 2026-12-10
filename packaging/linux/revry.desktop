@@ -2,7 +2,7 @@
 Type=Application
 Name=Revry
 Comment=Instant replay clips with hardware encoding
-Exec=revry ui
+Exec=revry
 Icon=revry
 Terminal=false
 Categories=AudioVideo;Video;Recorder;

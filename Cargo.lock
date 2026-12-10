@@ -6677,6 +6677,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "revry-core",
+ "tempfile",
 ]
 
 [[package]]
