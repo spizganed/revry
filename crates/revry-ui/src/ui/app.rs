@@ -68,6 +68,8 @@ pub struct RevryApp {
     focus: FocusHandle,
     library: Library,
     clips: Vec<Clip>,
+    /// Filtered and sorted indices into `clips`, refreshed on state changes.
+    shown_cache: Vec<usize>,
     meta: HashMap<PathBuf, ClipMeta>,
     requested: HashSet<PathBuf>,
     selected: Option<PathBuf>,
@@ -83,6 +85,8 @@ pub struct RevryApp {
     daemon: DaemonState,
     start_at: Option<Instant>,
     dir_stamp: Option<SystemTime>,
+    scan_seq: u64,
+    scan_task: Option<Task<()>>,
     /// Count of sidebar toggles: the animation key.
     toggles: u32,
     /// Clips that wait for a thumbnail. The thumbnail tasks read it.
@@ -133,6 +137,7 @@ impl RevryApp {
             |this, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     this.query = input.read(cx).value().to_string();
+                    this.refresh_shown();
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
@@ -181,7 +186,11 @@ impl RevryApp {
                         .spawn(async move { thumbs::make_meta(&dir, &clip) })
                         .await;
                     let alive = this.update(cx, |this, cx| {
+                        let has_duration = meta.duration.is_some();
                         this.meta.insert(meta.path.clone(), meta);
+                        if has_duration {
+                            this.refresh_shown();
+                        }
                         this.refresh_stage_title(cx);
                         cx.notify();
                     });
@@ -194,20 +203,29 @@ impl RevryApp {
         if opts.background {
             tasks.push(cx.spawn(async move |this, cx| {
                 loop {
-                    let Ok(socket) = this.read_with(cx, |this, _| this.opts.socket.clone()) else {
+                    let Ok((socket, save_dir)) = this.read_with(cx, |this, _| {
+                        (this.opts.socket.clone(), this.opts.save_dir.clone())
+                    }) else {
                         return;
                     };
-                    let state = cx
+                    let (state, stamp) = cx
                         .background_executor()
-                        .spawn(async move { daemon::poll(&socket) })
+                        .spawn(async move {
+                            let state = daemon::poll(&socket);
+                            let stamp =
+                                std::fs::metadata(&save_dir).and_then(|m| m.modified()).ok();
+                            (state, stamp)
+                        })
                         .await;
                     if this
-                        .update(cx, |this, cx| this.on_daemon(state, cx))
+                        .update(cx, |this, cx| {
+                            this.on_daemon(state, cx);
+                            if stamp != this.dir_stamp && this.scan_task.is_none() {
+                                this.rescan(cx);
+                            }
+                        })
                         .is_err()
                     {
-                        return;
-                    }
-                    if this.update(cx, |this, cx| this.check_dir(cx)).is_err() {
                         return;
                     }
                     cx.background_executor().timer(STATUS_POLL).await;
@@ -219,6 +237,7 @@ impl RevryApp {
             focus,
             library: Library::Loading,
             clips: Vec::new(),
+            shown_cache: Vec::new(),
             meta: HashMap::new(),
             requested: HashSet::new(),
             selected: None,
@@ -235,6 +254,8 @@ impl RevryApp {
             },
             start_at: None,
             dir_stamp: None,
+            scan_seq: 0,
+            scan_task: None,
             toggles: 0,
             thumbs,
             screen: Screen::Main,
@@ -275,16 +296,17 @@ impl RevryApp {
     /// The clips of the list as the user sees them: filtered by the
     /// search and in the order of the sort.
     pub fn shown(&self) -> Vec<&Clip> {
-        self.shown_ix()
-            .into_iter()
-            .map(|ix| &self.clips[ix])
-            .collect()
+        self.shown_cache.iter().map(|&ix| &self.clips[ix]).collect()
     }
 
-    fn shown_ix(&self) -> Vec<usize> {
-        library::arrange(&self.clips, self.prefs.sort, &self.query, |c| {
+    fn shown_ix(&self) -> &[usize] {
+        &self.shown_cache
+    }
+
+    fn refresh_shown(&mut self) {
+        self.shown_cache = library::arrange(&self.clips, self.prefs.sort, &self.query, |c| {
             self.meta.get(&c.path).and_then(|m| m.duration)
-        })
+        });
     }
 
     pub fn selected(&self) -> Option<&Path> {
@@ -636,21 +658,38 @@ impl RevryApp {
         }
     }
 
-    fn check_dir(&mut self, cx: &mut Context<Self>) {
-        let stamp = std::fs::metadata(&self.opts.save_dir)
-            .and_then(|m| m.modified())
-            .ok();
-        if stamp != self.dir_stamp {
-            self.rescan(cx);
-        }
+    /// Read the clip folder again on the background executor. Selection
+    /// survives by path.
+    pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        let dir = self.opts.save_dir.clone();
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        let seq = self.scan_seq;
+        self.scan_task = Some(cx.spawn(async move |this, cx| {
+            let (stamp, result) = cx
+                .background_executor()
+                .spawn(async move {
+                    let stamp = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                    let result = library::scan(&dir);
+                    (stamp, result)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.scan_seq == seq {
+                    this.scan_task = None;
+                    this.apply_scan(stamp, result, cx);
+                }
+            });
+        }));
     }
 
-    /// Read the clip folder again. Selection survives by path.
-    pub fn rescan(&mut self, cx: &mut Context<Self>) {
-        self.dir_stamp = std::fs::metadata(&self.opts.save_dir)
-            .and_then(|m| m.modified())
-            .ok();
-        match library::scan(&self.opts.save_dir) {
+    fn apply_scan(
+        &mut self,
+        stamp: Option<SystemTime>,
+        result: Result<Vec<Clip>, ScanError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dir_stamp = stamp;
+        match result {
             Ok(clips) => {
                 self.library = Library::Ready;
                 self.clips = clips;
@@ -664,6 +703,7 @@ impl RevryApp {
                 self.clips.clear();
             }
         }
+        self.refresh_shown();
         // Drop facts of files that changed or left.
         let known: HashSet<&PathBuf> = self.clips.iter().map(|c| &c.path).collect();
         self.meta.retain(|p, _| known.contains(p));
@@ -785,19 +825,24 @@ impl RevryApp {
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.query.clear();
+        self.refresh_shown();
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn set_sort(&mut self, sort: SortKey, cx: &mut Context<Self>) {
         self.prefs.sort = sort;
+        self.refresh_shown();
         self.save_prefs();
         cx.notify();
     }
 
     /// Make the title of `path` a text field with the file stem.
     fn start_rename(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen != Screen::Main || self.prefs.sidebar_collapsed {
+        if self.screen != Screen::Main
+            || self.prefs.sidebar_collapsed
+            || self.stage.read(cx).job_source() == Some(path.as_path())
+        {
             return;
         }
         let stem = path
@@ -827,6 +872,15 @@ impl RevryApp {
         let Some(path) = self.rename.as_ref().map(|r| r.path.clone()) else {
             return;
         };
+        if self.stage.read(cx).job_source() == Some(path.as_path()) {
+            if blur {
+                self.cancel_rename(window, cx);
+            } else if let Some(r) = self.rename.as_mut() {
+                r.error = Some("Wait for the current job to finish before renaming.".into());
+                cx.notify();
+            }
+            return;
+        }
         let name = self.rename_input.read(cx).value().to_string();
         let result = library::rename_target(&path, &name).and_then(|target| {
             if target != path {
@@ -865,6 +919,14 @@ impl RevryApp {
             self.requested.remove(old);
             self.requested.insert(new.clone());
         }
+        if let Some(clip) = self.clips.iter_mut().find(|c| c.path == old) {
+            clip.path = new.clone();
+            clip.title = new
+                .file_stem()
+                .map(|s| library::title_for(&s.to_string_lossy()))
+                .unwrap_or_default();
+        }
+        self.refresh_shown();
         let was_open = self.selected.as_deref() == Some(old);
         if was_open {
             self.selected = Some(new.clone());
@@ -1050,7 +1112,7 @@ impl RevryApp {
     ) -> Vec<impl IntoElement + use<>> {
         let look = *Look::global(cx);
         let focused = self.focus.is_focused(window);
-        let shown = self.shown_ix();
+        let shown = self.shown_cache.clone();
         let renaming = self
             .rename
             .as_ref()

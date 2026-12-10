@@ -179,6 +179,9 @@ impl Version {
     /// Parse `1.2.3`, `v1.2.3` and `1.2.3-rc.1`.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().trim_start_matches('v');
+        if text.contains(['/', '\\', '\0']) || text.contains("..") {
+            return None;
+        }
         let text = text.split('+').next()?;
         let (core, pre) = match text.split_once('-') {
             Some((core, pre)) => (core, Some(pre)),
@@ -462,12 +465,36 @@ pub fn install(kind: &InstallKind, release: &Release) -> Result<(), String> {
         _ => None,
     }
     .ok_or("This install cannot update itself.")?;
-    let stage = dir.join(".revry-update");
-    let _ = fs::remove_dir_all(&stage);
-    fs::create_dir(&stage).map_err(|e| format!("Cannot write in {}: {e}", dir.display()))?;
+    let stage = create_stage_dir(&dir)?;
     let result = stage_and_swap(kind, file, &expected, &dir, &stage);
     let _ = fs::remove_dir_all(&stage);
     result
+}
+
+fn create_stage_dir(dir: &Path) -> Result<PathBuf, String> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = dir.join(format!(".revry-update-{pid}-{seq}"));
+        match fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Cannot write in {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "Cannot create update staging dir in {}",
+        dir.display()
+    ))
+}
+
+fn is_single_component(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 fn stage_and_swap(
@@ -477,6 +504,9 @@ fn stage_and_swap(
     dir: &Path,
     stage: &Path,
 ) -> Result<(), String> {
+    if !is_single_component(&file.name) {
+        return Err(format!("Invalid asset name: {}", file.name));
+    }
     let part = stage.join(&file.name);
     let got = download(&file.url, &part)?;
     if got != expected {
@@ -516,16 +546,49 @@ fn stage_and_swap(
                     .and_then(|f| f.sync_all())
                     .map_err(|e| format!("Cannot write {name}: {e}"))?;
             }
-            // The renames come last and in one go, so a failed download or
-            // unpack never leaves a mix of two versions.
-            for name in BINARIES {
-                fs::rename(out.join(name), dir.join(name))
-                    .map_err(|e| format!("Cannot replace {name}: {e}"))?;
-            }
+            // Back up existing binaries first and roll back on any failure so
+            // a partial rename never leaves mixed versions on disk.
+            swap_binaries_with(&out, dir, stage, |src, dst| fs::rename(src, dst))?;
         }
         _ => return Err("This install cannot update itself.".into()),
     }
     sync_dir(dir);
+    Ok(())
+}
+
+fn swap_binaries_with<F>(out: &Path, dir: &Path, stage: &Path, mut rename: F) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let backup = stage.join("old");
+    fs::create_dir(&backup).map_err(|e| format!("Cannot prepare backup: {e}"))?;
+    let mut backed_up = Vec::new();
+    for name in BINARIES {
+        let dst = dir.join(name);
+        match fs::rename(&dst, backup.join(name)) {
+            Ok(()) => backed_up.push(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                for prev in backed_up.into_iter().rev() {
+                    let _ = fs::rename(backup.join(prev), dir.join(prev));
+                }
+                return Err(format!("Cannot replace {name}: {e}"));
+            }
+        }
+    }
+    let mut installed = Vec::new();
+    for name in BINARIES {
+        if let Err(e) = rename(&out.join(name), &dir.join(name)) {
+            for prev in installed.into_iter().rev() {
+                let _ = fs::remove_file(dir.join(prev));
+            }
+            for prev in backed_up.into_iter().rev() {
+                let _ = fs::rename(backup.join(prev), dir.join(prev));
+            }
+            return Err(format!("Cannot replace {name}: {e}"));
+        }
+        installed.push(name);
+    }
     Ok(())
 }
 
@@ -927,5 +990,54 @@ mod tests {
         assert!(install(&kind, &r).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert!(!dir.path().join(".revry-update").exists());
+    }
+
+    #[test]
+    fn create_stage_dir_is_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = create_stage_dir(dir.path()).unwrap();
+        let second = create_stage_dir(dir.path()).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+    }
+
+    #[test]
+    fn tarball_swap_rolls_back_on_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = create_stage_dir(dir.path()).unwrap();
+        let out = stage.join("new");
+        fs::create_dir(&out).unwrap();
+        for name in BINARIES {
+            fs::write(dir.path().join(name), format!("{name} old")).unwrap();
+            fs::write(out.join(name), format!("{name} new")).unwrap();
+        }
+        let err = swap_binaries_with(&out, dir.path(), &stage, |src, dst| {
+            if dst.file_name().and_then(|s| s.to_str()) == Some("revry-ui") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "blocked",
+                ));
+            }
+            fs::rename(src, dst)
+        })
+        .unwrap_err();
+        assert!(err.contains("revry-ui"), "{err}");
+        for name in BINARIES {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(name)).unwrap(),
+                format!("{name} old")
+            );
+        }
+    }
+
+    #[test]
+    fn version_parse_and_asset_reject_path_traversal() {
+        assert!(Version::parse("v1.0.0+../../evil").is_none());
+        assert!(Version::parse("v1.0.0-a/../../evil").is_none());
+        assert!(Version::parse(r"v1.0.0-a\evil").is_none());
+        assert!(!is_single_component("../evil"));
+        assert!(!is_single_component("sub/evil"));
+        assert!(is_single_component("Revry-1.0.0-x86_64.AppImage"));
     }
 }

@@ -273,6 +273,11 @@ impl Stage {
         self.clip.as_ref()
     }
 
+    /// The source clip path of the active Save, Shrink, or Upload job.
+    pub fn job_source(&self) -> Option<&std::path::Path> {
+        self.job.as_ref().map(|j| j.source.as_path())
+    }
+
     pub fn is_playing(&self) -> bool {
         self.playing
     }
@@ -355,6 +360,7 @@ impl Stage {
         self.stats = PlayStats::default();
         self.shrink_open = false;
         self.shrink_error = None;
+        self.upload_open = false;
         cx.notify();
     }
 

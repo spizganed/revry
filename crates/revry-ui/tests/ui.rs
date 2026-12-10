@@ -53,21 +53,24 @@ fn options(save_dir: &Path, cache: &Path) -> AppOptions {
 
 async fn open(opts: AppOptions, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<RevryApp>) {
     cx.update(|cx| ui::init(&opts, cx));
-    cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1280.), px(800.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            move |window, cx| cx.new(|cx| RevryApp::new(opts, window, cx)),
-        )
-    })
-    .await
-    .expect("open test window")
+    let out = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1280.), px(800.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| RevryApp::new(opts, window, cx)),
+            )
+        })
+        .await
+        .expect("open test window");
+    cx.run_until_parked();
+    out
 }
 
 /// A clip file. The bytes are not video, so its thumbnail fails, which the
@@ -1371,5 +1374,13 @@ async fn off_mode_makes_no_request(cx: &mut TestAppContext) {
     cx.update(|cx| {
         assert_eq!(*app.read(cx).update_state(), UpdateState::Idle);
         assert_eq!(app.read(cx).prefs().last_update_check, 0);
+    });
+}
+
+#[gpui_kit::test]
+async fn window_options_uses_desktop_app_id(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        let opts = ui::window_options(cx);
+        assert_eq!(opts.app_id.as_deref(), Some("dev.revry.Revry"));
     });
 }

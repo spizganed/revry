@@ -202,14 +202,21 @@ pub fn daemon_program() -> PathBuf {
 /// closes. Its output goes to the journal of the session (inherited
 /// stderr is closed on purpose: the UI has no terminal).
 pub fn start(program: &Path) -> io::Result<()> {
-    Command::new(program)
+    let mut child = Command::new(program)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map(drop)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot start {}: {e}", program.display())))
+        .map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot start {}: {e}", program.display()))
+        })?;
+    let _ = std::thread::Builder::new()
+        .name("revry-ui-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,5 +316,10 @@ mod tests {
         let state = poll(&sock);
         server.join().unwrap();
         assert_eq!(state.footer().text, "REC 42s");
+    }
+
+    #[test]
+    fn start_succeeds_for_short_lived_process() {
+        start(Path::new("true")).unwrap();
     }
 }

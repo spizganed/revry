@@ -215,7 +215,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
             title: Some("Revry".into()),
             ..Default::default()
         }),
-        app_id: Some("revry".into()),
+        app_id: Some("dev.revry.Revry".into()),
         window_min_size: Some(size(WINDOW_MIN_W, WINDOW_MIN_H)),
         icon: window_icon(),
         // GPUI caps an inactive window at about 30 fps. The stage asks for

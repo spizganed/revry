@@ -286,12 +286,7 @@ impl Stage {
             })
             .content(move |_, _, cx| {
                 let this = stage.read(cx);
-                // One stat for each frame while the popover is open.
-                let clip_bytes = this
-                    .clip
-                    .as_ref()
-                    .and_then(|c| std::fs::metadata(&c.path).ok())
-                    .map_or(0, |m| m.len());
+                let clip_bytes = this.clip.as_ref().map_or(0, |c| c.bytes);
                 let trimmed = this.trim().is_some_and(|t| !t.is_full());
                 let list: AnyElement = match &this.remotes {
                     UploadRemotes::Loading => h_flex()

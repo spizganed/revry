@@ -283,9 +283,8 @@ impl VideoInput {
     }
 
     fn pts(&self, f: &frame::Video) -> Duration {
-        let ts = f.timestamp().or(f.pts()).unwrap_or(self.start) - self.start;
-        let secs = ts.max(0) as f64 * f64::from(self.time_base);
-        Duration::from_secs_f64(secs)
+        let ts = f.timestamp().or(f.pts()).unwrap_or(self.start);
+        ts_to_duration(ts, self.start, self.time_base)
     }
 
     /// Read packets until the decoder gives a frame. `Ok(None)` at the end.
@@ -484,11 +483,10 @@ impl Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
-        // Unblock a pending send, then wait for the thread.
+        // Drain queued events so a blocked send returns; detach the handle
+        // so dropping a decoder never blocks the UI thread.
         while self.events.try_recv().is_ok() {}
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.thread.take();
     }
 }
 
@@ -666,6 +664,14 @@ pub fn clip_facts(path: &Path) -> Result<ClipFacts, MediaError> {
     Ok(ClipFacts { duration, audio })
 }
 
+fn ts_to_duration(ts: i64, start: i64, tb: ff::Rational) -> Duration {
+    if tb.denominator() <= 0 || tb.numerator() <= 0 {
+        return Duration::ZERO;
+    }
+    let secs = ts.saturating_sub(start).max(0) as f64 * f64::from(tb);
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO)
+}
+
 /// Keyframe times of the video stream, sorted. The container index is used
 /// when it has entries (Matroska cues, MP4 sample table); else the packets
 /// are read. `cancel` stops a long read and gives what is known.
@@ -679,7 +685,7 @@ pub fn keyframes(path: &Path, cancel: &AtomicBool) -> Result<Vec<Duration>, Medi
             .ok_or_else(|| err("the file has no video stream"))?;
         (s.index(), s.time_base(), s.start_time().max(0))
     };
-    let to_time = |ts: i64| Duration::from_secs_f64((ts - start).max(0) as f64 * f64::from(tb));
+    let to_time = |ts: i64| ts_to_duration(ts, start, tb);
     let mut out = Vec::new();
     // SAFETY: the stream pointer is valid while `ictx` lives. The index
     // entries belong to the stream and stay valid until the next read.
@@ -786,5 +792,40 @@ mod tests {
         assert_eq!(HwDecode::order_for(Some("none")), Vec::new());
         assert_eq!(HwDecode::order_for(Some("VAAPI")), vec![HwDecode::Vaapi]);
         assert_eq!(HwDecode::order_for(Some("cuda")), vec![HwDecode::Cuda]);
+    }
+
+    #[test]
+    fn ts_to_duration_handles_malformed_time_base() {
+        assert_eq!(
+            ts_to_duration(100, 0, ff::Rational::new(1, 0)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            ts_to_duration(100, 0, ff::Rational::new(-1, 30)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            ts_to_duration(100, 0, ff::Rational::new(0, 1)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            ts_to_duration(90_000, 0, ff::Rational::new(1, 90_000)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn decoder_drop_does_not_block_on_stuck_thread() {
+        let (commands, _command_rx) = unbounded();
+        let (_event_tx, events) = bounded(QUEUE);
+        let thread = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(5)));
+        let decoder = Decoder {
+            commands,
+            events,
+            thread: Some(thread),
+        };
+        let t0 = std::time::Instant::now();
+        drop(decoder);
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }
