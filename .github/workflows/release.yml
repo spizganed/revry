@@ -28,7 +28,9 @@ jobs:
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
             libswresample-dev libavfilter-dev libavdevice-dev \
             libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libdrm-dev \
-            libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+            libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+            libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev libxcb-xkb-dev libva-dev
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2

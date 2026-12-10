@@ -24,8 +24,8 @@ Revry keeps the last minutes of your screen in a ring buffer in RAM. You press a
 - Capture on Wayland (xdg-desktop-portal and PipeWire, with zero-copy DMA-BUF import) and on X11.
 - Per-app audio tracks: Game, Comms, Mic and Background.
 - MKV clips by default. Fragmented MP4 is an option.
-- Lossless trim and track mute with stream copy.
-- Shrink to a target size, with presets for 10, 25 and 50 MB and a custom size.
+- Lossless video trim with stream copy. Save mixes the audio tracks, at the levels you set, into one "Mix" track.
+- Shrink to a target size, with presets for 10, 25 and 50 MB and a custom size. The result is H.264 with one mixed audio track, so it plays in Discord, browsers and phones.
 - Clip library with thumbnails and a player.
 - First-launch wizard and a settings page.
 - Upload to your own cloud or NAS through `rclone`.
@@ -61,7 +61,9 @@ sudo apt-get install build-essential pkg-config clang libclang-dev \
   ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
   libswresample-dev libavfilter-dev libavdevice-dev \
   libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libdrm-dev \
-  libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+  libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev \
+  libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libx11-xcb-dev libxcb-xkb-dev libva-dev
 ```
 
 Build and run:
