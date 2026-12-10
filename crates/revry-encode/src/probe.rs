@@ -1,8 +1,8 @@
 //! Live encoder probe.
 //!
 //! FFmpeg does not show `NV_ENC_CAPS_*` or the VA-API config attributes
-//! (ADR 004). The probe opens a small encoder for each codec instead and
-//! sees whether it opens. It returns [`EncoderCaps`], which `revry-core`
+//! (a failed open is the signal). The probe opens a small encoder for each
+//! codec and sees whether it opens. It returns [`EncoderCaps`], which `revry-core`
 //! maps to a profile generation.
 //!
 //! Every open closes before the next one starts, and the probe runs before

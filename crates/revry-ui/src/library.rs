@@ -4,7 +4,7 @@
 //! `<stem>_<N>mb.mp4`. Save in the editor writes `<stem>_edit[_N].<ext>`.
 //! The UI also lists other video files in the folder.
 //! Nothing in a clip marks it as a game or a desktop recording, so the
-//! library has no Games and Desktop filters (see `docs/design/ui.md`).
+//! library has no Games and Desktop filters.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};

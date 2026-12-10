@@ -1,5 +1,5 @@
 //! Revry audio: per-app capture from PipeWire, track routing and the
-//! track mixer. Design: `docs/design/audio.md`.
+//! track mixer..
 //!
 //! - [`rules`]: the tracks, the routing rules and the pure classifier.
 //! - [`graph`]: the audio nodes of the PipeWire graph as plain data.

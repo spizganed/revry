@@ -117,6 +117,14 @@ fn shrink_to_one_mb() {
     let (dur, codecs) = probe(&out);
     assert!((dur - f64::from(SECONDS)).abs() <= 0.2, "duration {dur}");
     assert_eq!(codecs, ["h264", "opus", "opus"]);
+    // MP4 keeps a track title only as the handler name.
+    let ictx = ffmpeg_next::format::input(&out).unwrap();
+    let titles: Vec<_> = ictx
+        .streams()
+        .skip(1)
+        .map(|s| revry_encode::stream_title(&s.metadata()))
+        .collect();
+    assert_eq!(titles, [Some("Game".into()), Some("Mic".into())]);
 
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "not monotonic");
     assert_eq!(seen.last(), Some(&1.0));

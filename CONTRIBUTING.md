@@ -13,6 +13,15 @@ cargo test --workspace
 
 - Use `jiff` for dates and times. Do not add `chrono`.
 - Write docs and comments in short, active sentences.
+- Update `docs/ARCHITECTURE.md` in the same pull request when you change the structure.
+
+## Build
+
+The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0). The build needs the FFmpeg 8 development files, `libclang`, PipeWire and D-Bus headers. The list of Ubuntu 26.04 packages is in the README and in `.github/workflows/ci.yml`. Tests do not need a GPU. The hardware tests are ignored by default. Run them with `cargo test -p revry-encode --test hardware -- --ignored`.
+
+## Desktop test
+
+`tools/desktop-test.sh` runs the release daemon on a real desktop. It plays 3 YouTube videos full screen in your Firefox, saves a clip, shrinks it to 10, 25 and 50 MB, and writes the results and the daemon CPU, memory and GPU load to `/tmp/revry-desk/`. The first run asks for the screen in the portal dialog.
 
 ## Code style
 

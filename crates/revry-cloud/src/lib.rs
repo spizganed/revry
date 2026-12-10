@@ -2,7 +2,6 @@
 //!
 //! Revry owns an rclone config file and never reads the user's global one.
 //! Every rclone call has stdin set to null, so it cannot wait for input.
-//! See `docs/design/cloud.md`.
 
 mod error;
 mod nas;

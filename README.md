@@ -1,51 +1,125 @@
-# Revry
+<p align="center">
+  <img src="assets/icons/hicolor/256x256.png" alt="Revry icon" width="128">
+</p>
 
-Revry is an instant-replay recorder for Linux. It keeps the last minutes of your screen in a ring buffer. You press a key and Revry saves the clip.
+<h1 align="center">Revry</h1>
 
-Status: early scaffold (milestone M0). The capture and encode code does not exist yet.
+<p align="center">Instant-replay clip recorder for Linux.</p>
 
-## Features (planned)
+<p align="center">
+  <a href="https://github.com/spizganed/revry/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/spizganed/revry"></a>
+  <a href="https://github.com/spizganed/revry/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/spizganed/revry/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+</p>
 
-- Hardware encoding: NVENC (NVIDIA) and VA-API (AMD, Intel).
-- Wayland and X11 capture through `xdg-desktop-portal` and PipeWire.
-- Per-app audio tracks (game, voice, microphone, background).
-- MKV by default. Lossless trim and track mute in under one second.
-- No in-game overlay. A short audio chime confirms each save.
-- Local-first storage. Cloud upload is opt-in and uses your own accounts.
+<p align="center">
+  <img src="docs/media/library.png" alt="The Revry clip library" width="800">
+</p>
 
-## Parts
+Revry keeps the last minutes of your screen in a ring buffer in RAM. You press a key and Revry saves the buffer as a clip. A background daemon records. The desktop app starts on demand and costs nothing when closed.
 
-| Crate | Purpose |
+## Features
+
+- Hardware encoding with NVENC (NVIDIA) and VA-API (AMD, Intel) through the system FFmpeg libraries.
+- Capture on Wayland (xdg-desktop-portal and PipeWire, with zero-copy DMA-BUF import) and on X11.
+- Per-app audio tracks: Game, Comms, Mic and Background.
+- MKV clips by default. Fragmented MP4 is an option.
+- Lossless trim and track mute with stream copy.
+- Shrink to a target size, with presets for 10, 25 and 50 MB and a custom size.
+- Clip library with thumbnails and a player.
+- First-launch wizard and a settings page.
+- Upload to your own cloud or NAS through `rclone`.
+- Tray icon, global hotkey and a save sound. No in-game overlay.
+- Three themes.
+
+## Screenshots
+
+| | |
 | --- | --- |
-| `revry-core` | Config, GPU profiles, profile resolver |
-| `revry-capture` | Screen capture |
-| `revry-audio` | Per-app audio capture |
-| `revry-encode` | Encoders, ring buffer, remux |
-| `revry-cloud` | `rclone` upload bridge |
-| `revry-cli` | The `revry` command |
-| `revry-daemon` | Background daemon and tray |
-| `revry-ui` | On-demand GUI |
+| ![Clip editor](docs/media/editor.png) | ![Settings](docs/media/settings.png) |
+| ![First-launch wizard](docs/media/wizard.png) | ![Upload](docs/media/upload.png) |
 
-See `docs/ARCHITECTURE.md`.
+## Install
 
-## Build
+Revry has no released packages yet. Build it from source.
 
-Rust 1.92 or newer is required.
+The packaging files are in `packaging/linux/`. They cover AppImage, `.deb`, `.rpm`, Flatpak and two AUR packages (`revry-bin` and `revry-git`).
+
+Revry needs FFmpeg 8 (`libavcodec` 62). The packages that Revry needs at run time:
+
+- Ubuntu 26.04: `libavcodec62`, `libavformat62`, `libswscale9`, `libpipewire-0.3-0t64`, `libva2`, `xdg-desktop-portal`. Add `rclone` for upload.
+- Arch and CachyOS: `ffmpeg` (8 or newer), `pipewire`, `libva`, `xdg-desktop-portal`. Add `rclone` for upload.
+
+## Build from source
+
+`rust-toolchain.toml` pins Rust 1.100.0. `rustup` installs it on the first build.
+
+Ubuntu 26.04 build packages:
 
 ```sh
-cargo build --workspace
-cargo test --workspace
+sudo apt-get install build-essential pkg-config clang libclang-dev \
+  ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+  libswresample-dev libavfilter-dev libavdevice-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libdrm-dev \
+  libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
 ```
 
-## Install matrix
+Build and run:
 
-| Platform | Status |
-| --- | --- |
-| Linux (AppImage, deb, rpm, AUR, Flatpak) | Planned |
-| Windows | Planned for V2 |
+```sh
+cargo build --release
+./target/release/revry-daemon &
+./target/release/revry ui
+```
 
-## Docs
+The release build writes `revry`, `revry-daemon` and `revry-ui` to `target/release/`. Keep the three files in one folder.
 
-- `FAQ.md`
-- `CONTRIBUTING.md`
-- `docs/adr/`
+## Usage
+
+Press `Alt+F10` to save a clip. The default folder is `~/Videos/Revry`.
+
+```sh
+revry clip                       # save the buffer as a clip
+revry status                     # show the daemon status
+revry pause                      # stop buffering
+revry resume                     # start buffering again
+revry shrink clip.mkv --target 25   # shrink a clip to 25 MB or less
+revry ui                         # open the desktop app
+```
+
+Some compositors have no `GlobalShortcuts` portal. In that case, bind `revry clip` to a key in the compositor.
+
+## Configuration
+
+Revry reads `$XDG_CONFIG_HOME/revry/config.toml` (usually `~/.config/revry/config.toml`). A missing file or key gives the default. The settings page of the app edits the same file.
+
+```toml
+save_dir = "~/Videos/Revry"
+container = "mkv"          # or "mp4"
+audio_split = true
+save_cue = true
+notify = false
+buffer_seconds = 120
+
+[capture]
+mode = "desktop"           # or "allowlist" with apps = ["game"], or "manual"
+monitor = "active"
+
+[hotkey]
+save_clip = "Alt+F10"
+
+[encode]
+codec = "hevc"             # h264, hevc or av1
+rate_control = "vbr"
+bitrate_kbps = 40000
+```
+
+The GPU profiles in `profiles/gpus/` set the encoder defaults. The `[encode]` table replaces single values.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Common questions are in [FAQ.md](FAQ.md).
+
+## License
+
+Revry uses the [MIT license](LICENSE).

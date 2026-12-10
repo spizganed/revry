@@ -14,7 +14,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    # Ubuntu 26.04 ships FFmpeg 8 (libavcodec 62). See docs/adr/005-linux-packaging.md.
+    # Ubuntu 26.04 ships FFmpeg 8 (libavcodec 62).
     container: ubuntu:26.04
     env:
       APPIMAGE_EXTRACT_AND_RUN: '1'

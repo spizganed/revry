@@ -75,12 +75,36 @@ pub(crate) fn add_copy_stream(
     Ok(())
 }
 
+/// The default MP4 handler names. They are not track titles.
+const DEFAULT_HANDLERS: [&str; 2] = ["SoundHandler", "VideoHandler"];
+
+/// The title of a stream. MKV keeps it in `title`. MP4 keeps it only as
+/// the handler name, so a handler name other than the default counts too.
+pub fn stream_title(meta: &ff::DictionaryRef<'_>) -> Option<String> {
+    let title = meta.get("title").or_else(|| meta.get("TITLE"));
+    let handler = meta
+        .get("handler_name")
+        .filter(|h| !DEFAULT_HANDLERS.contains(&h.trim()));
+    title
+        .or(handler)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// Set the title of a stream for both containers: `title` for MKV and
+/// `handler_name` for MP4, which drops `title` on a track.
+fn set_title(d: &mut Dictionary<'_>, title: &str) {
+    d.set("title", title);
+    d.set("handler_name", title);
+}
+
 /// Container metadata of one stream: its title, and the language `und`
 /// for audio.
 fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     if let Some(t) = &s.title {
-        d.set("title", t);
+        set_title(&mut d, t);
     }
     if s.parameters.medium() == media::Type::Audio {
         d.set("language", "und");
@@ -91,11 +115,13 @@ fn stream_metadata(s: &StreamParams) -> Dictionary<'static> {
 /// The title and language of an input stream. Other tags (for example
 /// the Matroska `DURATION`) can be wrong after a remux, so they stay out.
 pub(crate) fn copied_metadata(ist: &format::stream::Stream<'_>) -> Dictionary<'static> {
+    let meta = ist.metadata();
     let mut d = Dictionary::new();
-    for (k, v) in ist.metadata().iter() {
-        if k.eq_ignore_ascii_case("title") || k.eq_ignore_ascii_case("language") {
-            d.set(&k.to_ascii_lowercase(), v);
-        }
+    if let Some(t) = stream_title(&meta) {
+        set_title(&mut d, &t);
+    }
+    if let Some(lang) = meta.get("language").or_else(|| meta.get("LANGUAGE")) {
+        d.set("language", lang);
     }
     d
 }

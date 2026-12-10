@@ -1,6 +1,6 @@
 //! Revry encode: encoder backends, the replay ring buffer and the
 //! stream-copy remuxer. It uses the system FFmpeg libraries through
-//! `ffmpeg-next` (see `docs/adr/004-ffmpeg-libraries.md`).
+//! `ffmpeg-next`.
 
 pub mod audio;
 mod av1;
@@ -24,7 +24,7 @@ pub use edit::{ExportError, ExportOptions, TrackEdit, export};
 pub use encoder::Encoder;
 pub use frame::{EncodedPacket, PixelFormat, Plane, TIME_BASE_DEN, VideoFrame};
 pub use gpu::{GpuFrame, Importer};
-pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, trim};
+pub use mux::{Container, RemuxOptions, mute_tracks, remux, save, save_mkv, stream_title, trim};
 pub use probe::probe;
 pub use shrink::{
     AudioPlan, BitratePlan, ShrinkError, ShrinkOptions, ShrinkPreset, ShrinkReport, ShrinkTarget,

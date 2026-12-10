@@ -1,7 +1,8 @@
 //! A small stderr logger for the `log` crate.
 //!
 //! `REVRY_LOG` sets the level (`error`, `warn`, `info`, `debug`, `trace`).
-//! The default is `info`.
+//! The default is `info`. Records from other crates show only from `warn`
+//! up: zbus logs each D-Bus call of the tray at `info`.
 
 use log::{LevelFilter, Log, Metadata, Record};
 
@@ -9,7 +10,12 @@ struct Stderr;
 
 impl Log for Stderr {
     fn enabled(&self, m: &Metadata<'_>) -> bool {
-        m.level() <= log::max_level()
+        let max = if m.target().starts_with("revry") {
+            log::max_level()
+        } else {
+            log::max_level().min(LevelFilter::Warn)
+        };
+        m.level() <= max
     }
 
     fn log(&self, r: &Record<'_>) {

@@ -37,6 +37,7 @@ use crate::audio::{AUDIO_CHANNELS, AUDIO_FRAME, AUDIO_RATE, AudioEncoder};
 use crate::backend::{Backend, BackendPreference, Candidate, Codec, EncoderOptions, candidates};
 use crate::frame::{EncodedPacket, TIME_BASE_DEN};
 use crate::mux::Container;
+use crate::mux::copied_metadata;
 use crate::{EncodeError, init};
 
 /// Share of the target size the streams may use. The rest is for the
@@ -577,17 +578,6 @@ fn scan(input: &Path) -> Result<Probe, ShrinkError> {
 fn again(e: &ff::Error) -> bool {
     matches!(e, ff::Error::Other { errno } if *errno == ff::util::error::EAGAIN)
         || matches!(e, ff::Error::Eof)
-}
-
-/// The title and language of an input stream.
-fn copied_metadata(ist: &format::stream::Stream<'_>) -> Dictionary<'static> {
-    let mut d = Dictionary::new();
-    for (k, v) in ist.metadata().iter() {
-        if k.eq_ignore_ascii_case("title") || k.eq_ignore_ascii_case("language") {
-            d.set(&k.to_ascii_lowercase(), v);
-        }
-    }
-    d
 }
 
 /// Output file with its stream time bases (known after the header).

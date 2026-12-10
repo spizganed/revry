@@ -5,7 +5,7 @@
 //! VA-API) and copies each frame to memory. Then swscale scales it to the
 //! size on screen and converts it to BGRA, and GPUI gets one image for each
 //! frame. Without a GPU decoder the CPU decodes. The player has no audio
-//! (muted by design). See `docs/design/ui.md` for the measurements.
+//! (muted by design).
 
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -652,13 +652,8 @@ pub fn clip_facts(path: &Path) -> Result<ClipFacts, MediaError> {
         .filter(|s| s.parameters().medium() == media::Type::Audio)
         .enumerate()
         .map(|(n, s)| {
-            let meta = s.metadata();
-            let title = meta
-                .get("title")
-                .or_else(|| meta.get("TITLE"))
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map_or_else(|| format!("Track {}", n + 1), str::to_string);
+            let title = revry_encode::stream_title(&s.metadata())
+                .unwrap_or_else(|| format!("Track {}", n + 1));
             // SAFETY: `codecpar` is valid while the input is open.
             let rate = unsafe { (*s.parameters().as_ptr()).bit_rate };
             AudioTrack {
