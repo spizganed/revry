@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, TrySendError};
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::Event;
+use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::shm::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, Window};
@@ -403,6 +405,37 @@ impl Session {
     }
 }
 
+/// Asks the X server to report changes of the root window. Returns `None`
+/// without the Damage extension: the capture then grabs every tick.
+fn watch_damage(conn: &RustConnection, root: Window) -> Option<damage::Damage> {
+    conn.extension_information(damage::X11_EXTENSION_NAME)
+        .ok()??;
+    conn.damage_query_version(1, 1).ok()?.reply().ok()?;
+    let id = conn.generate_id().ok()?;
+    conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+        .ok()?
+        .check()
+        .ok()?;
+    Some(id)
+}
+
+/// Reads the pending events. Returns `true` if the root window changed
+/// since the last call. Re-arms the damage report, so the server tells
+/// about the next change.
+fn take_damage(conn: &RustConnection, id: damage::Damage) -> Result<bool, CaptureError> {
+    let mut changed = false;
+    while let Some(event) = conn.poll_for_event().map_err(x11_err)? {
+        changed |= matches!(event, Event::DamageNotify(_));
+    }
+    if changed {
+        // Subtract before the grab: a change during the grab is reported.
+        conn.damage_subtract(id, x11rb::NONE, x11rb::NONE)
+            .map_err(x11_err)?;
+        conn.flush().map_err(x11_err)?;
+    }
+    Ok(changed)
+}
+
 /// Active RandR monitors for `root`. Empty when RandR is unavailable.
 fn query_monitors(conn: &RustConnection, root: Window) -> Vec<MonitorGeometry> {
     let Ok(cookie) = conn.randr_get_monitors(root, true) else {
@@ -563,6 +596,10 @@ impl X11Capture {
             );
         }
         let session = Session::attach(&conn, screen_num, initial_region, &self.diagnostics)?;
+        let damage = watch_damage(&conn, root);
+        if damage.is_none() {
+            log::info!("X11 capture: no Damage extension; every tick grabs the screen");
+        }
         self.stop.store(false, Ordering::Relaxed);
         let stop = self.stop.clone();
         let diag = self.diagnostics.clone();
@@ -578,6 +615,7 @@ impl X11Capture {
                     screen_num,
                     monitor,
                     net_active_window,
+                    damage,
                     &mut session,
                     fps,
                     &frames,
@@ -610,6 +648,7 @@ fn capture_loop(
     screen_num: usize,
     monitor: MonitorSelect,
     net_active_window: Option<u32>,
+    damage: Option<damage::Damage>,
     session: &mut Session,
     fps: u32,
     frames: &Sender<CapturedFrame>,
@@ -623,6 +662,9 @@ fn capture_loop(
     let interval = Duration::from_secs(1) / fps;
     let mut deadline = Instant::now();
     let mut count: u32 = 0;
+    // The first frame and the first frame of a new segment have no
+    // previous frame to repeat.
+    let mut changed = true;
     while !stop.load(Ordering::Relaxed) {
         let (sleep, next) = pace(deadline, Instant::now(), interval);
         std::thread::sleep(sleep);
@@ -644,9 +686,19 @@ fn capture_loop(
                     desired,
                 );
                 session.reattach(conn, screen_num, resolved, diag)?;
+                changed = true;
             }
         }
         count = count.wrapping_add(1);
+
+        // An unchanged screen sends no frame. The consumer repeats the last
+        // frame, as on Wayland when the compositor sends nothing.
+        if let Some(id) = damage {
+            changed |= take_damage(conn, id)?;
+            if !changed {
+                continue;
+            }
+        }
 
         if let Err(e) = session.grab(conn) {
             // A smaller screen makes the region invalid. Probe again,
@@ -664,12 +716,14 @@ fn capture_loop(
             spa_format: None,
             pts_ns: monotonic_ns(),
             data: FrameData::Shm {
-                bytes: session.mapping.bytes().to_vec(),
+                bytes: Arc::new(session.mapping.bytes().to_vec()),
                 stride: t.stride,
             },
         };
         let size = session.mapping.len as u32;
         let sent = frames.try_send(frame);
+        // A frame that the consumer did not take must go out next tick.
+        changed = matches!(sent, Err(TrySendError::Full(_)));
         if let Ok(mut d) = diag.lock() {
             if d.record_buffer(BufferDataType::MemFd, shm_decision, size) {
                 log::info!("X11 buffer: {}", d.summary());

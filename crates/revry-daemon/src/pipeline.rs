@@ -462,14 +462,15 @@ fn open_importer(spec: &PipelineSpec, cap: &mut CaptureSource) -> Option<Importe
 
 /// One frame for the encoder.
 enum Input<'a> {
-    Cpu(VideoFrame<'a>),
+    /// The pixels, and the buffer that holds them (the encoder shares it).
+    Cpu(VideoFrame<'a>, Option<Arc<Vec<u8>>>),
     Gpu(GpuFrame),
 }
 
 impl Input<'_> {
     fn size(&self) -> (u32, u32) {
         match self {
-            Self::Cpu(v) => (v.width, v.height),
+            Self::Cpu(v, _) => (v.width, v.height),
             Self::Gpu(g) => (g.width(), g.height()),
         }
     }
@@ -598,15 +599,21 @@ impl VideoSink<'_> {
         if self.encoder.is_none() {
             let fps = self.fps;
             let (out_w, out_h) = match (&input, self.max_resolution) {
-                (Input::Cpu(_), Some((mw, mh))) => {
+                (Input::Cpu(..), Some((mw, mh))) => {
                     revry_core::cap_resolution(width, height, mw, mh)
                 }
                 _ => (width, height),
             };
             let opened = match &input {
-                Input::Cpu(_) => {
-                    Encoder::open_scaled(self.candidates, width, height, out_w, out_h, fps)
-                }
+                Input::Cpu(vf, _) => Encoder::open_scaled(
+                    self.candidates,
+                    vf.format,
+                    width,
+                    height,
+                    out_w,
+                    out_h,
+                    fps,
+                ),
                 Input::Gpu(g) => Encoder::open_gpu(self.candidates, g, fps),
             };
             match opened {
@@ -636,7 +643,7 @@ impl VideoSink<'_> {
         }
         let enc = self.encoder.as_mut().expect("encoder is open");
         let encoded = match input {
-            Input::Cpu(vf) => enc.encode(&vf),
+            Input::Cpu(vf, owner) => enc.encode_shared(&vf, owner.as_ref()),
             Input::Gpu(g) => enc.encode_gpu(g),
         };
         match encoded {
@@ -801,7 +808,11 @@ impl VideoLoop<'_> {
             Some(Held::Cpu(f)) => match to_video_frame(f, &mut self.scratch) {
                 Ok(mut v) => {
                     v.pts_ns = pts;
-                    Input::Cpu(v)
+                    let owner = match &f.data {
+                        FrameData::Shm { bytes, .. } => Some(Arc::clone(bytes)),
+                        FrameData::DmaBuf { .. } => None,
+                    };
+                    Input::Cpu(v, owner)
                 }
                 Err(e) => {
                     self.flags.drops.fetch_add(1, Ordering::Relaxed);
@@ -1092,7 +1103,7 @@ fn synthetic_video(v: SyntheticVideo, tx: &FrameTx<CapturedFrame>, flags: &Flags
             spa_format: None,
             pts_ns: monotonic_ns(),
             data: FrameData::Shm {
-                bytes,
+                bytes: Arc::new(bytes),
                 stride: v.width,
             },
         };

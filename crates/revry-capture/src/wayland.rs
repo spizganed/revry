@@ -932,7 +932,7 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
             let range = shm_copy_range(chunk_offset, chunk_size, stride, size.height, raw.maxsize);
             match (range, datas[0].data()) {
                 (Some(r), Some(mem)) => FrameData::Shm {
-                    bytes: mem[r].to_vec(),
+                    bytes: Arc::new(mem[r].to_vec()),
                     stride,
                 },
                 _ => {

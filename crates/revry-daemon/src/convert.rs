@@ -135,6 +135,7 @@ pub fn to_video_frame<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn shm(format: u32, w: u32, h: u32, stride: u32, bytes: Vec<u8>) -> CapturedFrame {
         CapturedFrame {
@@ -143,7 +144,10 @@ mod tests {
             format,
             spa_format: None,
             pts_ns: 42,
-            data: FrameData::Shm { bytes, stride },
+            data: FrameData::Shm {
+                bytes: Arc::new(bytes),
+                stride,
+            },
         }
     }
 

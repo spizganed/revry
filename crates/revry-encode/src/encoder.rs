@@ -49,12 +49,14 @@ pub struct Encoder {
 }
 
 /// Pixel format of the CPU frames for the encoder. VA-API gets them
-/// uploaded into NV12 surfaces.
-fn encoder_input(backend: Backend) -> Pixel {
-    match backend {
+/// uploaded into NV12 surfaces. NVENC takes BGRA and converts it on the
+/// GPU, so a BGRA source needs no CPU conversion.
+fn encoder_input(backend: Backend, source: PixelFormat) -> Pixel {
+    match (backend, source) {
         // libx265 has no NV12 input. YUV420P works for both software encoders.
-        Backend::Software => Pixel::YUV420P,
-        Backend::Nvenc | Backend::Vaapi => Pixel::NV12,
+        (Backend::Software, _) => Pixel::YUV420P,
+        (Backend::Nvenc, PixelFormat::Bgra) => Pixel::BGRA,
+        (Backend::Nvenc | Backend::Vaapi, _) => Pixel::NV12,
     }
 }
 
@@ -73,6 +75,7 @@ fn open_one(
     width: u32,
     height: u32,
     fps: u32,
+    input: Pixel,
     hw: Option<(&BufRef, Pixel)>,
 ) -> Result<encoder::Video, ff::Error> {
     let codec = encoder::find_by_name(c.encoder).ok_or(ff::Error::EncoderNotFound)?;
@@ -91,7 +94,7 @@ fn open_one(
             // ownership of the new reference and frees it on close.
             unsafe { (*enc.as_mut_ptr()).hw_frames_ctx = r.into_raw() };
         }
-        None => enc.set_format(encoder_input(c.backend)),
+        None => enc.set_format(input),
     }
     enc.set_time_base(Rational(1, TIME_BASE_DEN));
     enc.set_frame_rate(Some(Rational(fps as i32, 1)));
@@ -157,13 +160,24 @@ impl Encoder {
         height: u32,
         fps: u32,
     ) -> Result<Self, EncodeError> {
-        Self::open_scaled(candidates, width, height, width, height, fps)
+        Self::open_scaled(
+            candidates,
+            PixelFormat::Nv12,
+            width,
+            height,
+            width,
+            height,
+            fps,
+        )
     }
 
     /// Open the first candidate that works, scaling CPU frames from
-    /// `src_width x src_height` to `out_width x out_height`.
+    /// `src_width x src_height` to `out_width x out_height`. `source` is the
+    /// format of the frames that `encode` will get: NVENC takes BGRA without
+    /// a CPU conversion.
     pub fn open_scaled(
         candidates: &[Candidate],
+        source: PixelFormat,
         src_width: u32,
         src_height: u32,
         out_width: u32,
@@ -171,7 +185,7 @@ impl Encoder {
         fps: u32,
     ) -> Result<Self, EncodeError> {
         Self::open_inner(
-            candidates, src_width, src_height, out_width, out_height, fps, None,
+            candidates, source, src_width, src_height, out_width, out_height, fps, None,
         )
     }
 
@@ -193,6 +207,7 @@ impl Encoder {
         let pixel = first.frame.format();
         Self::open_inner(
             &own,
+            PixelFormat::Nv12,
             first.width(),
             first.height(),
             first.width(),
@@ -202,8 +217,10 @@ impl Encoder {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_inner(
         candidates: &[Candidate],
+        source: PixelFormat,
         src_width: u32,
         src_height: u32,
         width: u32,
@@ -229,8 +246,9 @@ impl Encoder {
                 _ => None,
             };
             let hw = gpu_input.or(upload.as_ref().map(|f| (f, Pixel::VAAPI)));
+            let input = encoder_input(c.backend, source);
             for options in &c.option_sets {
-                match open_one(c, options, width, height, fps, hw) {
+                match open_one(c, options, width, height, fps, input, hw) {
                     Ok(enc) => {
                         let mut params = StreamParams {
                             parameters: codec::Parameters::from(&enc),
@@ -257,7 +275,7 @@ impl Encoder {
                             src_height,
                             width,
                             height,
-                            input: encoder_input(c.backend),
+                            input,
                             frame_duration: i64::from(TIME_BASE_DEN) / i64::from(fps),
                             scaler: None,
                             params,
@@ -339,6 +357,17 @@ impl Encoder {
 
     /// Encode one frame. Returns the packets the encoder has ready.
     pub fn encode(&mut self, f: &VideoFrame<'_>) -> Result<Vec<EncodedPacket>, EncodeError> {
+        self.encode_shared(f, None)
+    }
+
+    /// Like `encode`. `owner` is the buffer that holds the pixels of `f`.
+    /// A BGRA frame whose plane lies inside `owner` goes to the encoder with
+    /// no copy: the encoder frame holds a reference to `owner`.
+    pub fn encode_shared(
+        &mut self,
+        f: &VideoFrame<'_>,
+        owner: Option<&Arc<Vec<u8>>>,
+    ) -> Result<Vec<EncodedPacket>, EncodeError> {
         if self.gpu {
             return Err(EncodeError::BadFrame("the encoder takes GPU frames".into()));
         }
@@ -348,7 +377,10 @@ impl Encoder {
                 f.width, f.height, self.src_width, self.src_height
             )));
         }
-        let src = fill_frame(f)?;
+        let src = match owner.and_then(|o| share_frame(f, o)) {
+            Some(s) => s,
+            None => fill_frame(f)?,
+        };
         let mut out = if src.format() == self.input
             && self.src_width == self.width
             && self.src_height == self.height
@@ -425,6 +457,59 @@ impl Encoder {
     }
 }
 
+/// Frees the reference to the pixel buffer when FFmpeg drops the frame.
+unsafe extern "C" fn release_shared(opaque: *mut std::ffi::c_void, _data: *mut u8) {
+    // SAFETY: `opaque` is the `Box<Arc<Vec<u8>>>` that `share_frame` made.
+    drop(unsafe { Box::from_raw(opaque.cast::<Arc<Vec<u8>>>()) });
+}
+
+/// Wrap a BGRA plane of `owner` in an FFmpeg frame with no copy. Returns
+/// `None` when the frame is not BGRA or the plane is not inside `owner`:
+/// the caller then copies the pixels with `fill_frame`.
+fn share_frame(f: &VideoFrame<'_>, owner: &Arc<Vec<u8>>) -> Option<frame::Video> {
+    let [plane] = f.planes.as_slice() else {
+        return None;
+    };
+    let (w, h) = (f.width as usize, f.height as usize);
+    if f.format != PixelFormat::Bgra || h == 0 || plane.stride < w * 4 {
+        return None;
+    }
+    let len = plane.stride * (h - 1) + w * 4;
+    let stride = i32::try_from(plane.stride).ok()?;
+    let start = plane.data.as_ptr() as usize;
+    let base = owner.as_ptr() as usize;
+    if plane.data.len() < len || start < base || start + len > base + owner.len() {
+        return None;
+    }
+    let mut out = frame::Video::empty();
+    let opaque = Box::into_raw(Box::new(Arc::clone(owner)));
+    // SAFETY: the buffer covers `len` bytes inside `owner`. The new frame
+    // owns a reference to `owner`, so the bytes live until the last frame
+    // reference drops. The buffer is read-only, so FFmpeg never writes it.
+    // `release_shared` frees `opaque` once.
+    unsafe {
+        let buf = ff::ffi::av_buffer_create(
+            plane.data.as_ptr().cast_mut(),
+            len,
+            Some(release_shared),
+            opaque.cast(),
+            ff::ffi::AV_BUFFER_FLAG_READONLY,
+        );
+        if buf.is_null() {
+            drop(Box::from_raw(opaque));
+            return None;
+        }
+        let raw = out.as_mut_ptr();
+        (*raw).buf[0] = buf;
+        (*raw).data[0] = plane.data.as_ptr().cast_mut();
+        (*raw).linesize[0] = stride;
+        (*raw).width = f.width as i32;
+        (*raw).height = f.height as i32;
+        (*raw).format = ff::ffi::AVPixelFormat::AV_PIX_FMT_BGRA as i32;
+    }
+    Some(out)
+}
+
 /// Copy a CPU frame into an FFmpeg frame. Checks plane count and sizes.
 fn fill_frame(f: &VideoFrame<'_>) -> Result<frame::Video, EncodeError> {
     let (w, h) = (f.width as usize, f.height as usize);
@@ -498,7 +583,7 @@ mod tests {
         } else {
             vec![("cpu-used", "8".into())]
         };
-        let mut enc = open_one(&c, &opts, w, h, 30, None).unwrap();
+        let mut enc = open_one(&c, &opts, w, h, 30, Pixel::YUV420P, None).unwrap();
         let par = codec::Parameters::from(&enc);
         let extra = extradata(&par).to_vec();
         let mut f = frame::Video::new(Pixel::YUV420P, w, h);
@@ -563,7 +648,8 @@ mod tests {
             vendor: revry_core::Vendor::Nvidia,
             option_sets: vec![vec![("preset", "ultrafast".into()), ("crf", "28".into())]],
         };
-        let mut enc = Encoder::open_scaled(&[c], 640, 360, 320, 180, 30).expect("libx264 opens");
+        let mut enc = Encoder::open_scaled(&[c], PixelFormat::Bgra, 640, 360, 320, 180, 30)
+            .expect("libx264 opens");
         // SAFETY: `parameters` holds a valid `AVCodecParameters`.
         let (out_w, out_h) = unsafe {
             let par = enc.stream_params().parameters.as_ptr();

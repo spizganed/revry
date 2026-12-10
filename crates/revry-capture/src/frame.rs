@@ -1,6 +1,7 @@
 //! Frame types that capture backends produce.
 
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 /// Builds a DRM fourcc code from four ASCII bytes.
 pub const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -68,8 +69,9 @@ pub fn packed_bytes_per_pixel(drm_fourcc: u32) -> Option<u32> {
 pub enum FrameData {
     /// CPU memory. The backend copies the pixels out of the shared buffer.
     Shm {
-        /// Pixel rows. Each row is `stride` bytes.
-        bytes: Vec<u8>,
+        /// Pixel rows. Each row is `stride` bytes. The encoder shares the
+        /// buffer with the frame (no copy) and repeats it in idle slots.
+        bytes: Arc<Vec<u8>>,
         /// Bytes from the start of one row to the start of the next row.
         stride: u32,
     },
