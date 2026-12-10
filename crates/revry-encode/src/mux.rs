@@ -311,6 +311,7 @@ pub(crate) enum Pick {
 /// - Without a range, all packets of kept streams are written.
 /// - With a range `[in, out)`, the reference stream starts at its first
 ///   keyframe (the seek puts it at or before `in`). Its pts sets the start.
+///   It skips later packets with a pts before the start (open GOP).
 ///   The reference stream ends at the first packet with dts at or after
 ///   `out`.
 /// - Each other stream is selected by its own timestamps: a packet is
@@ -360,6 +361,12 @@ impl Selector {
                     return Pick::Skip;
                 }
                 self.start_ns = Some(pts_ns.or(dts_ns).unwrap_or(0));
+            }
+            // An open GOP has leading pictures that show before the
+            // keyframe and need frames before it. They would get a
+            // negative pts, and a decoder cannot show them.
+            if pts_ns.is_some_and(|t| self.start_ns.is_some_and(|s| t < s)) {
+                return Pick::Skip;
             }
             // Decode order: a packet with dts before the end can still be
             // a reference for a frame shown before the end.
@@ -578,6 +585,24 @@ mod tests {
         assert_eq!(
             s.pick(0, false, Some(1000 * MS), Some(1000 * MS)),
             Pick::Stop
+        );
+    }
+
+    #[test]
+    fn trim_skips_leading_pictures_of_an_open_gop() {
+        let mut s = Selector::new(Some((1000 * MS, 3000 * MS)), 0, &[true]);
+        assert_eq!(
+            s.pick(0, true, Some(1000 * MS), Some(1000 * MS)),
+            Pick::Write
+        );
+        // Shown before the keyframe, decoded after it.
+        assert_eq!(
+            s.pick(0, false, Some(960 * MS), Some(1040 * MS)),
+            Pick::Skip
+        );
+        assert_eq!(
+            s.pick(0, false, Some(1080 * MS), Some(1080 * MS)),
+            Pick::Write
         );
     }
 }

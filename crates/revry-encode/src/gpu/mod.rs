@@ -279,8 +279,9 @@ pub(crate) fn frames_of(f: &frame::Video) -> Option<BufRef> {
 /// A VA-API frames context (NV12) on the first AMD or Intel render node,
 /// for the upload of CPU frames.
 pub(crate) fn vaapi_upload_frames(width: u32, height: u32) -> Result<BufRef, ImportError> {
-    let node =
-        vaapi_render_node().ok_or_else(|| ImportError::new("no AMD or Intel render node"))?;
+    // The encoder does not know the profile vendor here.
+    let node = vaapi_render_node(&[PCI_AMD, PCI_INTEL], None)
+        .ok_or_else(|| ImportError::new("no AMD or Intel render node"))?;
     let device = hw_device(
         ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
         Some(&node.to_string_lossy()),
@@ -325,10 +326,22 @@ const PCI_NVIDIA: u16 = 0x10de;
 const PCI_AMD: u16 = 0x1002;
 const PCI_INTEL: u16 = 0x8086;
 
-/// Render nodes and their PCI vendor, from `sys` (`/sys/class/drm`).
-/// The paths are `/dev/dri/renderD*`, sorted.
-pub(crate) fn render_nodes(sys: &Path) -> Vec<(PathBuf, u16)> {
-    let mut out: Vec<(PathBuf, u16)> = std::fs::read_dir(sys)
+/// A DRM render node of the system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenderNode {
+    /// `/dev/dri/renderD*`.
+    pub(crate) path: PathBuf,
+    /// PCI vendor ID.
+    pub(crate) vendor: u16,
+    /// Resolved sysfs path of the PCI device. Two nodes with the same
+    /// path belong to one GPU.
+    pub(crate) device: PathBuf,
+}
+
+/// Render nodes and their PCI vendor, from `sys` (`/sys/class/drm`),
+/// sorted by path.
+pub(crate) fn render_nodes(sys: &Path) -> Vec<RenderNode> {
+    let mut out: Vec<RenderNode> = std::fs::read_dir(sys)
         .into_iter()
         .flatten()
         .flatten()
@@ -337,29 +350,59 @@ pub(crate) fn render_nodes(sys: &Path) -> Vec<(PathBuf, u16)> {
             if !name.starts_with("renderD") {
                 return None;
             }
-            let vendor = std::fs::read_to_string(e.path().join("device/vendor")).ok()?;
+            let dev = e.path().join("device");
+            let vendor = std::fs::read_to_string(dev.join("vendor")).ok()?;
             let vendor = u16::from_str_radix(vendor.trim().trim_start_matches("0x"), 16).ok()?;
-            Some((Path::new("/dev/dri").join(name), vendor))
+            Some(RenderNode {
+                path: Path::new("/dev/dri").join(name),
+                vendor,
+                device: std::fs::canonicalize(&dev).unwrap_or(dev),
+            })
         })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
-/// The first render node of a vendor in `vendors`.
-pub(crate) fn pick_render_node(nodes: &[(PathBuf, u16)], vendors: &[u16]) -> Option<PathBuf> {
-    nodes
-        .iter()
-        .find(|(_, v)| vendors.contains(v))
-        .map(|(p, _)| p.clone())
+/// The sysfs PCI device of a DRM device number (a card or a render node),
+/// for example from the main device of the DMA-BUF feedback.
+fn device_of(dev: u64) -> Option<PathBuf> {
+    let (major, minor) = (libc::major(dev), libc::minor(dev));
+    std::fs::canonicalize(format!("/sys/dev/char/{major}:{minor}/device")).ok()
 }
 
-/// The render node of the first AMD or Intel GPU (the VA-API devices).
-pub(crate) fn vaapi_render_node() -> Option<PathBuf> {
+/// The render node on the GPU `device` when it is one of `vendors`, else
+/// the first render node of a vendor in `vendors`.
+pub(crate) fn pick_render_node(
+    nodes: &[RenderNode],
+    vendors: &[u16],
+    device: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut of_vendor = nodes.iter().filter(|n| vendors.contains(&n.vendor));
+    of_vendor
+        .clone()
+        .find(|n| device.is_some_and(|d| n.device == d))
+        .or_else(|| of_vendor.next())
+        .map(|n| n.path.clone())
+}
+
+/// The VA-API render node of a vendor. `dev` is the number of the DRM
+/// device of the DMA-BUFs, when known.
+fn vaapi_render_node(vendors: &[u16], dev: Option<u64>) -> Option<PathBuf> {
     pick_render_node(
         &render_nodes(Path::new("/sys/class/drm")),
-        &[PCI_AMD, PCI_INTEL],
+        vendors,
+        dev.and_then(device_of).as_deref(),
     )
+}
+
+/// The PCI vendor IDs of the VA-API GPUs of a vendor.
+fn vaapi_vendor_ids(vendor: Vendor) -> &'static [u16] {
+    match vendor {
+        Vendor::Amd => &[PCI_AMD],
+        Vendor::Intel => &[PCI_INTEL],
+        Vendor::Nvidia => &[],
+    }
 }
 
 /// Imports DMA-BUF frames into hardware frames for one encoder backend.
@@ -372,12 +415,20 @@ impl Importer {
     /// Opens the importer for a GPU vendor: CUDA for NVIDIA, VA-API for AMD
     /// and Intel. Fails when the libraries or the device are missing.
     pub fn open(vendor: Vendor) -> Result<Self, ImportError> {
+        Self::open_on(vendor, None)
+    }
+
+    /// Like `open`. For AMD and Intel, `device` is the number (`dev_t`) of
+    /// the DRM device that makes the DMA-BUFs, when the capture knows it.
+    /// The importer then uses the render node of that GPU. Without it, the
+    /// importer uses the first render node of the vendor.
+    pub fn open_on(vendor: Vendor, device: Option<u64>) -> Result<Self, ImportError> {
         crate::init().map_err(|e| ImportError::new(e.to_string()))?;
         match vendor {
             Vendor::Nvidia => Ok(Self::Cuda(Box::new(cuda::CudaImporter::open()?))),
             Vendor::Amd | Vendor::Intel => {
-                let node = vaapi_render_node()
-                    .ok_or_else(|| ImportError::new("no AMD or Intel render node"))?;
+                let node = vaapi_render_node(vaapi_vendor_ids(vendor), device)
+                    .ok_or_else(|| ImportError::new(format!("no {vendor:?} render node")))?;
                 Ok(Self::Vaapi(Box::new(vaapi::VaapiImporter::open(&node)?)))
             }
         }
@@ -442,17 +493,53 @@ impl std::fmt::Debug for Importer {
 mod tests {
     use super::*;
 
+    fn node(name: &str, vendor: u16, device: &str) -> RenderNode {
+        RenderNode {
+            path: PathBuf::from("/dev/dri").join(name),
+            vendor,
+            device: PathBuf::from(device),
+        }
+    }
+
     #[test]
     fn render_node_pick() {
         let nodes = vec![
-            (PathBuf::from("/dev/dri/renderD128"), PCI_NVIDIA),
-            (PathBuf::from("/dev/dri/renderD129"), PCI_AMD),
+            node("renderD128", PCI_NVIDIA, "/pci/0"),
+            node("renderD129", PCI_AMD, "/pci/1"),
+            node("renderD130", PCI_INTEL, "/pci/2"),
+            node("renderD131", PCI_AMD, "/pci/3"),
         ];
+        let both = [PCI_AMD, PCI_INTEL];
+        let pick = |v: &[u16], d: Option<&str>| pick_render_node(&nodes, v, d.map(Path::new));
+        // No device: the first node of the vendor.
         assert_eq!(
-            pick_render_node(&nodes, &[PCI_AMD, PCI_INTEL]),
+            pick(&[PCI_AMD], None),
             Some(PathBuf::from("/dev/dri/renderD129"))
         );
-        assert_eq!(pick_render_node(&nodes, &[PCI_INTEL]), None);
+        assert_eq!(
+            pick(&[PCI_INTEL], None),
+            Some(PathBuf::from("/dev/dri/renderD130"))
+        );
+        // The device of the DMA-BUFs wins.
+        assert_eq!(
+            pick(&[PCI_AMD], Some("/pci/3")),
+            Some(PathBuf::from("/dev/dri/renderD131"))
+        );
+        assert_eq!(
+            pick(&both, Some("/pci/2")),
+            Some(PathBuf::from("/dev/dri/renderD130"))
+        );
+        // A device of another vendor, or an unknown one, does not count.
+        assert_eq!(
+            pick(&[PCI_AMD], Some("/pci/2")),
+            Some(PathBuf::from("/dev/dri/renderD129"))
+        );
+        assert_eq!(
+            pick(&[PCI_AMD], Some("/pci/9")),
+            Some(PathBuf::from("/dev/dri/renderD129"))
+        );
+        assert_eq!(pick(&[], None), None);
+        assert_eq!(pick_render_node(&nodes[..1], &both, None), None);
     }
 
     #[test]
@@ -463,9 +550,13 @@ mod tests {
             std::fs::create_dir_all(&dev).unwrap();
             std::fs::write(dev.join("vendor"), vendor).unwrap();
         }
+        let nodes = render_nodes(dir.path());
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].path, PathBuf::from("/dev/dri/renderD129"));
+        assert_eq!(nodes[0].vendor, PCI_INTEL);
         assert_eq!(
-            render_nodes(dir.path()),
-            vec![(PathBuf::from("/dev/dri/renderD129"), PCI_INTEL)]
+            nodes[0].device,
+            std::fs::canonicalize(dir.path().join("renderD129/device")).unwrap()
         );
     }
 

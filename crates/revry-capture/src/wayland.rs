@@ -12,6 +12,7 @@ use ashpd::desktop::PersistMode;
 use ashpd::desktop::Session;
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use crossbeam_channel::{Sender, TrySendError};
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -30,7 +31,7 @@ use crate::frame::{BufferHold, CapturedFrame, FrameData, monotonic_ns, packed_by
 use crate::pacer::FramePacer;
 use crate::pw_params;
 use crate::token;
-use crate::{CaptureError, ErrorSlot, report_error};
+use crate::{Cancel, CaptureError, ErrorSlot, report_error};
 
 impl From<ashpd::Error> for CaptureError {
     fn from(e: ashpd::Error) -> Self {
@@ -44,6 +45,13 @@ impl From<pw::Error> for CaptureError {
     }
 }
 
+/// The app ID that Revry registers with the portal.
+const APP_ID: &str = "dev.revry.Revry";
+
+/// The app ID that the portal knows this process by. Set by the first
+/// [`portal_runtime`] call.
+static PORTAL_APP_ID: OnceLock<String> = OnceLock::new();
+
 /// Returns the tokio runtime for all portal calls in the process.
 ///
 /// ashpd keeps one D-Bus connection for the process. Its reader task runs
@@ -55,7 +63,9 @@ impl From<pw::Error> for CaptureError {
 /// `dev.revry.Revry`. Without it the portal dialog says "unidentifiable
 /// application", and GlobalShortcuts refuses the request. The portal accepts
 /// the register only when `dev.revry.Revry.desktop` is installed and its
-/// `Exec` program is on `PATH`.
+/// `Exec` program is on `PATH`. When the register fails, the portal takes
+/// the app ID from the systemd unit of the process (see
+/// [`app_id_from_cgroup`]).
 pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
@@ -66,17 +76,45 @@ pub fn portal_runtime() -> Result<&'static tokio::runtime::Runtime, CaptureError
             .build()
             .map_err(|e| e.to_string())
             .inspect(|rt| {
-                let id = ashpd::AppID::try_from("dev.revry.Revry").expect("valid app ID");
-                if let Err(e) = rt.block_on(ashpd::register_host_app(id)) {
-                    log::warn!(
-                        "portal: cannot register the app ID dev.revry.Revry ({e}). \
-                         Install dev.revry.Revry.desktop with its Exec program on PATH"
-                    );
-                }
+                let id = ashpd::AppID::try_from(APP_ID).expect("valid app ID");
+                let app_id = match rt.block_on(ashpd::register_host_app(id)) {
+                    Ok(()) => APP_ID.to_string(),
+                    Err(e) => {
+                        let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+                            .ok()
+                            .and_then(|c| app_id_from_cgroup(&c))
+                            .unwrap_or_default();
+                        log::warn!(
+                            "portal: cannot register the app ID {APP_ID} ({e}); the portal \
+                             uses {cgroup:?}. Install {APP_ID}.desktop with its Exec \
+                             program on PATH"
+                        );
+                        cgroup
+                    }
+                };
+                let _ = PORTAL_APP_ID.set(app_id);
             })
     })
     .as_ref()
     .map_err(|e| CaptureError::Portal(format!("portal runtime: {e}")))
+}
+
+/// The app ID of a host process as xdg-desktop-portal reads it from the
+/// systemd unit in `/proc/self/cgroup`: `app[-<launcher>]-<ID>[@<x>].service`
+/// or `app[-<launcher>]-<ID>-<x>.scope`. `None` for other units (the
+/// portal then uses an empty app ID).
+fn app_id_from_cgroup(cgroup: &str) -> Option<String> {
+    let unit = cgroup.lines().last()?.rsplit('/').next()?;
+    let name = unit.strip_prefix("app-")?;
+    let name = if let Some(service) = name.strip_suffix(".service") {
+        service.split('@').next()?
+    } else {
+        name.strip_suffix(".scope")?.rsplit_once('-')?.0
+    };
+    // A launcher prefix comes before the first `-`. The ID itself has
+    // its `-` escaped as `\x2d`.
+    let id = name.split_once('-').map_or(name, |(_, id)| id);
+    (!id.is_empty()).then(|| id.replace("\\x2d", "-"))
 }
 
 /// Returns `true` if the ScreenCast portal answers and offers monitors.
@@ -107,6 +145,8 @@ enum Cmd {
         ptr: usize,
         id: u64,
     },
+    /// The portal session closed: the user stopped the share.
+    SessionClosed,
 }
 
 /// A running portal session. The proxy and the session stay alive until
@@ -118,9 +158,43 @@ struct Portal {
     fd: OwnedFd,
 }
 
-async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> {
-    let proxy = Screencast::new().await?;
-    let session = proxy.create_session(Default::default()).await?;
+/// Opens the portal session and starts the stream. `cancel` ends the
+/// wait for the dialog: the session (and its dialog) closes.
+async fn open_portal(token_path: Option<&Path>, cancel: &Cancel) -> Result<Portal, CaptureError> {
+    let aborted = || CaptureError::Aborted;
+    let proxy = cancel.run(Screencast::new()).await.ok_or_else(aborted)??;
+    let session = cancel
+        .run(proxy.create_session(Default::default()))
+        .await
+        .ok_or_else(aborted)??;
+    let result = cancel
+        .run(select_and_start(&proxy, &session, token_path))
+        .await
+        .ok_or_else(aborted)
+        .flatten();
+    match result {
+        Ok((node_id, fd)) => Ok(Portal {
+            proxy,
+            session,
+            node_id,
+            fd,
+        }),
+        Err(e) => {
+            if let Err(close) = session.close().await {
+                log::debug!("portal session close failed: {close}");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Asks for the source (the dialog, or the restore token) and starts the
+/// stream. Returns the PipeWire node and the remote fd.
+async fn select_and_start(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    token_path: Option<&Path>,
+) -> Result<(u32, OwnedFd), CaptureError> {
     let cursor = match proxy.available_cursor_modes().await {
         Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
         _ => {
@@ -128,10 +202,11 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
             CursorMode::HIDDEN
         }
     };
-    let restore = token_path.and_then(token::load_restore_token);
+    let app_id = PORTAL_APP_ID.get().map_or("", String::as_str);
+    let restore = token_path.and_then(|p| token::load_restore_token(p, app_id));
     proxy
         .select_sources(
-            &session,
+            session,
             SelectSourcesOptions::default()
                 .set_cursor_mode(cursor)
                 .set_sources(SourceType::MONITOR)
@@ -142,12 +217,14 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
         .await?
         .response()?;
     let streams = proxy
-        .start(&session, None, Default::default())
+        .start(session, None, Default::default())
         .await?
         .response()?;
-    // Each start returns a new token. Store it. Never log the token.
+    // Each start returns a new token. Store it at once, with no await
+    // before: a cancel can stop this function only at an await. Never log
+    // the token.
     if let (Some(path), Some(new_token)) = (token_path, streams.restore_token())
-        && let Err(e) = token::save_restore_token(path, new_token)
+        && let Err(e) = token::save_restore_token(path, app_id, new_token)
     {
         log::warn!("cannot store the portal restore token: {e}");
     }
@@ -161,14 +238,9 @@ async fn open_portal(token_path: Option<&Path>) -> Result<Portal, CaptureError> 
         stream.size()
     );
     let fd = proxy
-        .open_pipe_wire_remote(&session, Default::default())
+        .open_pipe_wire_remote(session, Default::default())
         .await?;
-    Ok(Portal {
-        proxy,
-        session,
-        node_id,
-        fd,
-    })
+    Ok((node_id, fd))
 }
 
 /// Wayland capture backend.
@@ -234,8 +306,14 @@ impl WaylandCapture {
     }
 
     /// Opens the portal (the user may see a dialog) and starts the stream.
-    /// Blocks until the stream connects or the portal fails.
-    pub fn start(&mut self, frames: Sender<CapturedFrame>) -> Result<(), CaptureError> {
+    /// Blocks until the stream connects, the portal fails, or `cancel`
+    /// comes ([`CaptureError::Aborted`]). The capture thread is joined
+    /// before an error returns, so no portal call stays behind.
+    pub fn start(
+        &mut self,
+        frames: Sender<CapturedFrame>,
+        cancel: &Cancel,
+    ) -> Result<(), CaptureError> {
         if self.is_running() {
             return Err(CaptureError::AlreadyRunning);
         }
@@ -249,10 +327,16 @@ impl WaylandCapture {
         let error = self.error.clone();
         let token_path = self.token_path.clone();
         let fps = self.fps;
+        let cancel = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("revry-capture-wayland".into())
             .spawn(move || {
-                capture_thread(token_path, fps, frames, diag, dmabuf, error, ready_tx);
+                let start = Start {
+                    token_path,
+                    cancel,
+                    ready: ready_tx,
+                };
+                capture_thread(start, fps, frames, diag, dmabuf, error);
             })
             .map_err(CaptureError::Io)?;
         match ready_rx.recv() {
@@ -290,15 +374,26 @@ impl Default for WaylandCapture {
 
 type Ready = mpsc::Sender<Result<pw::channel::Sender<Cmd>, CaptureError>>;
 
-fn capture_thread(
+/// What the capture thread needs until the stream connects.
+struct Start {
     token_path: Option<PathBuf>,
+    cancel: Cancel,
+    ready: Ready,
+}
+
+fn capture_thread(
+    start: Start,
     fps: u32,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     dmabuf: DmaBufFormats,
     error: ErrorSlot,
-    ready: Ready,
 ) {
+    let Start {
+        token_path,
+        cancel,
+        ready,
+    } = start;
     let rt = match portal_runtime() {
         Ok(rt) => rt,
         Err(e) => {
@@ -306,7 +401,7 @@ fn capture_thread(
             return;
         }
     };
-    let portal = match rt.block_on(open_portal(token_path.as_deref())) {
+    let portal = match rt.block_on(open_portal(token_path.as_deref(), &cancel)) {
         Ok(p) => p,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -319,13 +414,32 @@ fn capture_thread(
         node_id,
         fd,
     } = portal;
-    if let Err(e) = run_stream(fd, node_id, fps, frames, diag, dmabuf, &ready) {
+    let session = Arc::new(session);
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
+    // The compositor ends the share ("Stop sharing") with the session
+    // `Closed` signal.
+    let watch = {
+        let (session, cmd) = (Arc::clone(&session), cmd_tx.clone());
+        rt.spawn(async move {
+            match session.receive_closed().await {
+                Ok(closed) => {
+                    if std::pin::pin!(closed).next().await.is_some() {
+                        let _ = cmd.send(Cmd::SessionClosed);
+                    }
+                }
+                Err(e) => log::warn!("portal: cannot watch the session: {e}"),
+            }
+        })
+    };
+    let channel = (cmd_tx, cmd_rx);
+    if let Err(e) = run_stream((fd, node_id), fps, frames, diag, dmabuf, channel, &ready) {
         // Before connect, `start` waits for the error. After connect, the
         // receiver is gone: store the error for the owner.
         if let Err(mpsc::SendError(Err(e))) = ready.send(Err(e)) {
             report_error(&error, e);
         }
     }
+    watch.abort();
     if let Err(e) = rt.block_on(session.close()) {
         log::debug!("portal session close failed: {e}");
     }
@@ -350,6 +464,8 @@ struct StreamState {
     pacer: FramePacer,
     /// The error that ends the stream. `run_stream` returns it.
     failure: ErrorSlot,
+    /// The stream reached `Streaming` once.
+    streamed: bool,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     cmd: pw::channel::Sender<Cmd>,
@@ -363,13 +479,15 @@ fn pods(bytes: &[Vec<u8>]) -> Vec<&Pod> {
         .collect()
 }
 
+/// Runs the PipeWire stream of the portal node `remote` (the remote fd and
+/// the node ID) until stop or failure.
 fn run_stream(
-    fd: OwnedFd,
-    node_id: u32,
+    (fd, node_id): (OwnedFd, u32),
     fps: u32,
     frames: Sender<CapturedFrame>,
     diag: Arc<Mutex<Diagnostics>>,
     dmabuf: DmaBufFormats,
+    (cmd_tx, cmd_rx): (pw::channel::Sender<Cmd>, pw::channel::Receiver<Cmd>),
     ready: &Ready,
 ) -> Result<(), CaptureError> {
     pw::init();
@@ -386,7 +504,6 @@ fn run_stream(
         },
     )?;
 
-    let (cmd_tx, cmd_rx) = pw::channel::channel::<Cmd>();
     let failure = ErrorSlot::default();
     let live = LiveBuffers::default();
     let reneg = Rc::new(RefCell::new(Renegotiation::new(dmabuf.clone())));
@@ -399,18 +516,29 @@ fn run_stream(
         next_id: 1,
         pacer: FramePacer::new(fps),
         failure: failure.clone(),
+        streamed: false,
         frames,
         diag: diag.clone(),
         cmd: cmd_tx.clone(),
         mainloop: mainloop.clone(),
     };
 
-    let _listener = stream
+    let listener = stream
         .add_local_listener_with_user_data(state)
         .state_changed(|_, st, old, new| {
             log::info!("PipeWire stream state: {old:?} -> {new:?}");
-            if let pw::stream::StreamState::Error(msg) = new {
-                fail(st, CaptureError::PipeWire(format!("stream error: {msg}")));
+            match new {
+                pw::stream::StreamState::Error(msg) => {
+                    fail(st, CaptureError::PipeWire(format!("stream error: {msg}")));
+                }
+                pw::stream::StreamState::Streaming => st.streamed = true,
+                // The producer node went away: the compositor ended the
+                // share. `Paused` is not an end: a format change also
+                // passes through it.
+                pw::stream::StreamState::Unconnected if st.streamed => {
+                    fail(st, CaptureError::ShareEnded);
+                }
+                _ => {}
             }
         })
         .param_changed(on_param_changed)
@@ -430,6 +558,10 @@ fn run_stream(
     let loop_failure = failure.clone();
     let _attached = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         Cmd::Stop => quit_loop.quit(),
+        Cmd::SessionClosed => {
+            report_error(&loop_failure, CaptureError::ShareEnded);
+            quit_loop.quit();
+        }
         Cmd::Release { ptr, id } => {
             if live.borrow().get(&ptr) == Some(&id) {
                 // SAFETY: `ptr` came from `dequeue_raw_buffer` of this
@@ -494,6 +626,9 @@ fn run_stream(
         return Ok(());
     }
     mainloop.run();
+    // Our own disconnect is not an end of the share: remove the listener
+    // first.
+    drop(listener);
     let _ = stream.disconnect();
     match crate::take_error(&failure) {
         Some(e) => Err(e),
@@ -767,5 +902,33 @@ fn on_process(stream: &pw::stream::Stream, st: &mut StreamState) {
 fn count_drop(diag: &Mutex<Diagnostics>) {
     if let Ok(mut d) = diag.lock() {
         d.dropped += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_id_comes_from_the_systemd_unit() {
+        let id = |unit: &str| {
+            app_id_from_cgroup(&format!(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}\n"
+            ))
+        };
+        assert_eq!(
+            id("app-dev.revry.Revry@12ab.service").as_deref(),
+            Some("dev.revry.Revry")
+        );
+        assert_eq!(
+            id("app-gnome-dev.revry.Revry-4242.scope").as_deref(),
+            Some("dev.revry.Revry")
+        );
+        assert_eq!(
+            id("app-org.a\\x2db.C-7.scope").as_deref(),
+            Some("org.a-b.C")
+        );
+        assert_eq!(id("revry-daemon.service"), None);
+        assert_eq!(app_id_from_cgroup(""), None);
     }
 }

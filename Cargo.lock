@@ -6660,6 +6660,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd 0.14.3",
  "crossbeam-channel",
+ "futures-util",
  "libc",
  "log",
  "pipewire",
@@ -6757,10 +6758,13 @@ dependencies = [
  "revry-cloud",
  "revry-core",
  "revry-encode",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "toml 0.8.23",
+ "ureq",
 ]
 
 [[package]]

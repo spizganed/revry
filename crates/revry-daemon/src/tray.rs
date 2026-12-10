@@ -23,7 +23,7 @@ pub fn status_line(s: &StatusInfo) -> String {
     let state = if s.paused {
         "Paused"
     } else if s.halted {
-        "Stopped (dialog cancelled)"
+        "Stopped (no screen share)"
     } else if s.buffering {
         "Buffering"
     } else {
@@ -73,8 +73,22 @@ fn spawn_ui() {
         .and_then(|exe| exe.parent().map(|dir| dir.join("revry-ui")))
         .filter(|p| p.exists());
     let program = sibling.unwrap_or_else(|| "revry-ui".into());
-    if let Err(e) = Command::new(&program).spawn() {
-        log::warn!("tray: cannot start {}: {e}", program.display());
+    spawn_reaped(Command::new(&program), &program.display().to_string());
+}
+
+/// Start `cmd` and wait for it on a detached thread, so the ended child
+/// does not stay as a zombie.
+fn spawn_reaped(mut cmd: Command, what: &str) {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let r = std::thread::Builder::new()
+                .name("revry-reap".into())
+                .spawn(move || drop(child.wait()));
+            if let Err(e) = r {
+                log::warn!("tray: cannot wait for {what}: {e}");
+            }
+        }
+        Err(e) => log::warn!("tray: cannot start {what}: {e}"),
     }
 }
 
@@ -83,9 +97,9 @@ fn open_folder(dir: &Path) {
         log::warn!("tray: cannot create {}: {e}", dir.display());
         return;
     }
-    if let Err(e) = Command::new("xdg-open").arg(dir).spawn() {
-        log::warn!("tray: xdg-open: {e}");
-    }
+    let mut cmd = Command::new("xdg-open");
+    cmd.arg(dir);
+    spawn_reaped(cmd, "xdg-open");
 }
 
 fn run(daemon: &Arc<Daemon>) {

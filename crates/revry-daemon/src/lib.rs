@@ -26,12 +26,23 @@ use revry_core::{CaptureMode, Config, ContainerKind, EncodeOverrides, GpuProfile
 use revry_encode::{BackendPreference, Container, DEFAULT_AUDIO_BITRATE, Snapshot, StreamParams};
 
 use backoff::Backoff;
-use pipeline::{BufferHandle, Pipeline, PipelineSpec, Source, StartError, SyntheticVideo};
+use pipeline::{BufferHandle, Cancel, Pipeline, PipelineSpec, Source, StartError, SyntheticVideo};
 
 /// How often the allowlist watcher reads `/proc`.
 pub const ALLOWLIST_POLL: Duration = Duration::from_secs(2);
 /// How often a blocked pipeline start looks at the stop flag and the state.
 const START_POLL: Duration = Duration::from_millis(100);
+/// How long the controller sleeps between two reconciles, unless woken.
+const CONTROL_PERIOD: Duration = Duration::from_millis(500);
+/// A client must send its next request within this time, else the
+/// daemon closes the connection.
+const CLIENT_IDLE: Duration = Duration::from_secs(30);
+/// The longest time that one answer may wait for a client that does not
+/// read.
+const CLIENT_WRITE: Duration = Duration::from_secs(10);
+/// The running binary. It stays valid after a package upgrade replaced
+/// the file, unlike `current_exe` ("... (deleted)").
+pub const SELF_EXE: &str = "/proc/self/exe";
 /// Shutdown waits this long for Shrink jobs to clean up.
 const JOB_WAIT: Duration = Duration::from_secs(30);
 /// A new pipeline must hold this many seconds (at most) before the start
@@ -194,8 +205,9 @@ struct Inner {
     old_drops: u64,
     /// Delay between failed starts. Resets when a new pipeline is proven.
     backoff: Backoff,
-    /// The user cancelled the portal dialog. No start until the user
-    /// resumes, so the dialog does not come back by itself.
+    /// The user cancelled the portal dialog or stopped the screen share.
+    /// No start until the user resumes, so the dialog does not come back
+    /// by itself.
     halted: bool,
 }
 
@@ -274,6 +286,9 @@ pub struct Daemon {
     /// portal dialog), so `inner` is not held for it.
     control: Mutex<()>,
     stop: Arc<AtomicBool>,
+    /// Set to wake the controller before its next period.
+    wake: Mutex<bool>,
+    woken: Condvar,
     job_exe: Option<PathBuf>,
     /// Number of running Shrink jobs. Shutdown waits for 0.
     jobs: Mutex<usize>,
@@ -315,6 +330,8 @@ impl Daemon {
             inner: Mutex::new(inner),
             control: Mutex::new(()),
             stop,
+            wake: Mutex::new(false),
+            woken: Condvar::new(),
             job_exe: opts.job_exe.clone(),
             jobs: Mutex::new(0),
             jobs_done: Condvar::new(),
@@ -328,6 +345,23 @@ impl Daemon {
     /// Ask the daemon to exit.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake_controller();
+    }
+
+    /// Make the controller reconcile now.
+    fn wake_controller(&self) {
+        *lock(&self.wake) = true;
+        self.woken.notify_all();
+    }
+
+    /// Sleep until [`CONTROL_PERIOD`] passed or the controller is woken.
+    fn wait_for_wake(&self) {
+        let g = lock(&self.wake);
+        let (mut g, _) = self
+            .woken
+            .wait_timeout_while(g, CONTROL_PERIOD, |woken| !*woken)
+            .unwrap_or_else(|e| e.into_inner());
+        *g = false;
     }
 
     /// True after a `Restart` request. The caller starts the process again
@@ -360,35 +394,14 @@ impl Daemon {
         })
     }
 
-    /// Run `Pipeline::start` on a helper thread and wait for it. Returns
-    /// `None` if the stop flag came first, or the state no longer wants a
-    /// pipeline (pause, halt, allowlist app gone). The helper then ends
-    /// alone and drops its pipeline, so neither exit nor a pause waits for
-    /// the portal dialog.
+    /// Start a pipeline (see [`run_start`]). `None`: the state stopped
+    /// wanting it before the start ended.
     fn start_pipeline(&self, spec: &PipelineSpec) -> Option<Result<Pipeline, StartError>> {
-        let (tx, rx) = mpsc::channel();
         let spec = spec.clone();
-        let helper = std::thread::Builder::new()
-            .name("revry-start".into())
-            .spawn(move || {
-                let _ = tx.send(Pipeline::start(&spec));
-            });
-        if let Err(e) = helper {
-            return Some(Err(StartError::Failed(format!("start thread: {e}"))));
-        }
-        loop {
-            match rx.recv_timeout(START_POLL) {
-                Ok(r) => return Some(r),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !self.should_run() {
-                        return None;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Some(Err(StartError::Failed("start thread ended".into())));
-                }
-            }
-        }
+        run_start(
+            move |cancel| Pipeline::start(&spec, cancel),
+            || self.should_run(),
+        )
     }
 
     /// Start or stop the pipeline to match the state.
@@ -405,8 +418,15 @@ impl Daemon {
             g.old_drops += p.drops();
             // Set before the stop (it joins threads), so clips keep working.
             g.retain(p.handle(), Instant::now(), self.max_age());
-            let delay = g.backoff.fail(Instant::now());
-            log::warn!("buffer: pipeline failed; next try in {} s", delay.as_secs());
+            if p.share_ended() {
+                log::warn!(
+                    "buffer: the screen share was stopped; resume the buffer to share again"
+                );
+                g.halted = true;
+            } else {
+                let delay = g.backoff.fail(Instant::now());
+                log::warn!("buffer: pipeline failed; next try in {} s", delay.as_secs());
+            }
             drop(g);
             drop(p.stop());
             g = lock(&self.inner);
@@ -470,6 +490,9 @@ impl Daemon {
         }
     }
 
+    /// Pause: stop the pipeline before the return. Resume: the controller
+    /// starts the pipeline, so the call does not wait for the portal
+    /// dialog.
     pub fn set_paused(&self, paused: bool) {
         {
             let mut g = lock(&self.inner);
@@ -480,7 +503,11 @@ impl Daemon {
                 g.halted = false;
             }
         }
-        self.reconcile();
+        if paused {
+            self.reconcile();
+        } else {
+            self.wake_controller();
+        }
     }
 
     pub fn status(&self) -> StatusInfo {
@@ -554,11 +581,10 @@ impl Daemon {
         let _job = self.begin_job().ok_or("the daemon is stopping")?;
         let output = reserve_shrunk_path(input, target_mb)
             .map_err(|e| format!("cannot create the output file: {e}"))?;
-        let exe = match &self.job_exe {
-            Some(p) => p.clone(),
-            None => std::env::current_exe()
-                .map_err(|e| format!("cannot find the daemon binary: {e}"))?,
-        };
+        let exe = self
+            .job_exe
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(SELF_EXE));
         let job = shrink_job::JobSpec {
             input: input.to_path_buf(),
             output: output.clone(),
@@ -718,9 +744,54 @@ pub fn spawn_controller(daemon: &Arc<Daemon>) -> io::Result<std::thread::JoinHan
                     ));
                 }
                 d.reconcile();
-                std::thread::sleep(Duration::from_millis(500));
+                d.wait_for_wake();
             }
         })
+}
+
+/// Run `start` on a helper thread and wait for it. When `keep` turns
+/// false (pause, halt, stop, the allowlist app is gone), cancel the start
+/// and join the helper. The portal session then closes before the
+/// return, so the token file is complete before an exec, and no second
+/// start can run beside this one. `None`: the start was cancelled; a
+/// pipeline that started first is dropped (stopped).
+fn run_start<T: Send + 'static>(
+    start: impl FnOnce(&Cancel) -> Result<T, StartError> + Send + 'static,
+    keep: impl Fn() -> bool,
+) -> Option<Result<T, StartError>> {
+    let cancel = Cancel::default();
+    let (tx, rx) = mpsc::channel();
+    let helper = {
+        let cancel = cancel.clone();
+        std::thread::Builder::new()
+            .name("revry-start".into())
+            .spawn(move || {
+                let _ = tx.send(start(&cancel));
+            })
+    };
+    let helper = match helper {
+        Ok(h) => h,
+        Err(e) => return Some(Err(StartError::Failed(format!("start thread: {e}")))),
+    };
+    let result = loop {
+        match rx.recv_timeout(START_POLL) {
+            Ok(r) => break Some(r),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !keep() {
+                    cancel.cancel();
+                    break None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Some(Err(StartError::Failed("start thread ended".into())));
+            }
+        }
+    };
+    if result.is_none() {
+        drop(rx.recv());
+    }
+    let _ = helper.join();
+    result
 }
 
 /// Bind the socket at `path`. Remove a stale socket file first.
@@ -786,12 +857,30 @@ fn client_gone(stream: &UnixStream) -> bool {
     n == 0
 }
 
-fn handle_client(mut stream: UnixStream, daemon: &Daemon) -> io::Result<()> {
+fn handle_client(stream: UnixStream, daemon: &Daemon) -> io::Result<()> {
+    serve_client(stream, daemon, CLIENT_IDLE)
+}
+
+/// Answer the requests of one client. A client that sends no request for
+/// `idle`, or does not read an answer for [`CLIENT_WRITE`], is dropped, so
+/// a stuck client never holds a thread.
+fn serve_client(mut stream: UnixStream, daemon: &Daemon, idle: Duration) -> io::Result<()> {
     stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(idle))?;
+    stream.set_write_timeout(Some(CLIENT_WRITE))?;
     loop {
         let req: Request = match ipc::read_frame(&mut stream) {
             Ok(req) => req,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                log::debug!("client: no request for {} s; closed", idle.as_secs());
+                return Ok(());
+            }
             Err(e) => {
                 let _ = ipc::write_frame(&mut stream, &Response::Error(e.to_string()));
                 return Err(e);
@@ -1032,6 +1121,71 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(job);
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_start_is_joined_before_the_return() {
+        use std::sync::atomic::AtomicUsize;
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let keep = Arc::new(AtomicBool::new(true));
+        let k = Arc::clone(&keep);
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            k.store(false, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let r = run_start(
+            |cancel: &Cancel| {
+                RUNNING.fetch_add(1, Ordering::SeqCst);
+                // A portal dialog: it waits until the cancel.
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // The session close takes some time.
+                std::thread::sleep(Duration::from_millis(200));
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || keep.load(Ordering::Relaxed),
+        );
+        flip.join().unwrap();
+        assert!(r.is_none());
+        // The helper ended before the return: nothing runs beside a next
+        // start.
+        assert_eq!(RUNNING.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        // A start that ends while wanted gives its result.
+        let r = run_start(
+            |_: &Cancel| Err::<(), _>(StartError::Failed("x".into())),
+            || true,
+        );
+        assert_eq!(r, Some(Err(StartError::Failed("x".into()))));
+    }
+
+    #[test]
+    fn resume_returns_before_the_start() {
+        let d = synthetic_daemon(Config {
+            capture: CaptureMode::Manual,
+            ..Config::default()
+        });
+        assert_eq!(d.handle_request(&Request::Resume), Response::Ok);
+        // No controller runs here: the resume only woke it.
+        let s = d.status();
+        assert!(!s.paused && !s.buffering, "{s:?}");
+        assert!(*lock(&d.wake));
+    }
+
+    #[test]
+    fn an_idle_client_is_dropped() {
+        let d = synthetic_daemon(Config::default());
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let t = std::thread::spawn(move || serve_client(server, &d, Duration::from_millis(200)));
+        t.join().unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The daemon closed its end.
+        let mut buf = [0u8; 1];
+        assert_eq!(std::io::Read::read(&mut client, &mut buf).unwrap(), 0);
     }
 
     #[test]

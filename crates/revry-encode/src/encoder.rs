@@ -36,6 +36,8 @@ pub struct Encoder {
     /// AV1 without a sequence header in the extradata. The first packet
     /// sets the crop, so `stream_params` is final after the first packet.
     crop_pending: bool,
+    /// `params` changed after `stream_params` was last taken.
+    params_changed: bool,
     /// VA-API frames context: CPU frames go up to the GPU before encode.
     upload: Option<BufRef>,
     /// The encoder takes GPU frames (`encode_gpu`), not CPU frames.
@@ -235,6 +237,7 @@ impl Encoder {
                             scaler: None,
                             params,
                             crop_pending,
+                            params_changed: false,
                             upload,
                             gpu: gpu_input.is_some(),
                         });
@@ -264,6 +267,15 @@ impl Encoder {
     /// Stream parameters for the muxer.
     pub fn stream_params(&self) -> &StreamParams {
         &self.params
+    }
+
+    /// The stream parameters, if they changed after the open. An AV1
+    /// encoder without a sequence header in the extradata learns the crop
+    /// from its first packet. Call this after each encode and give the
+    /// result to the muxer in place of the first parameters. Returns `Some`
+    /// once for each change.
+    pub fn take_changed_params(&mut self) -> Option<StreamParams> {
+        std::mem::take(&mut self.params_changed).then(|| self.params.clone())
     }
 
     /// Encode one GPU frame. Returns the packets the encoder has ready.
@@ -359,6 +371,7 @@ impl Encoder {
                             av1_padding(pkt.data().unwrap_or_default(), self.width, self.height)
                     {
                         self.params.set_crop(r, b)?;
+                        self.params_changed = true;
                         self.crop_pending = false;
                     }
                     let pts = pkt.pts().unwrap_or(0);

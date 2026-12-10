@@ -36,6 +36,7 @@ struct Args {
 
 fn main() -> ExitCode {
     logger::init();
+    set_process_name();
     let args = Args::parse();
     if args.shrink_job {
         return revry_daemon::shrink_job::run_child();
@@ -86,16 +87,35 @@ fn main() -> ExitCode {
     log::info!("stopped");
     if daemon.restart_requested() {
         // Same PID, so a service manager keeps supervising the daemon.
+        // `/proc/self/exe` still works after an upgrade replaced the file.
         use std::os::unix::process::CommandExt;
-        let err = std::env::current_exe().map(|exe| {
-            std::process::Command::new(exe)
-                .args(std::env::args_os().skip(1))
-                .exec()
-        });
-        match err {
-            Ok(e) | Err(e) => log::error!("restart: cannot start again: {e}"),
+        let mut args = std::env::args_os();
+        let mut cmd = std::process::Command::new(revry_daemon::SELF_EXE);
+        if let Some(arg0) = args.next() {
+            cmd.arg0(arg0);
         }
+        let e = cmd.args(args).exec();
+        log::error!("restart: cannot start again: {e}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Set the process name (`comm`) to the base name of `argv[0]`. An exec of
+/// `/proc/self/exe` (restart, Shrink job) names the process `exe`, which
+/// `pgrep revry-daemon` and the service status do not find.
+fn set_process_name() {
+    let Some(arg0) = std::env::args_os().next() else {
+        return;
+    };
+    let path = std::path::PathBuf::from(arg0);
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let Ok(name) = std::ffi::CString::new(name.as_encoded_bytes()) else {
+        return;
+    };
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string; the kernel cuts
+    // it to 15 bytes.
+    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
 }

@@ -346,12 +346,15 @@ fn run(
         )?;
         Some((mixer, index))
     };
+    // The video sets the start of a range. Without video, the first kept
+    // stream does. An input with audio only has the mix as its reference.
+    let is_kept = |i: usize| !matches!(lanes[i], Lane::Drop);
     let reference = ictx
         .streams()
         .best(media::Type::Video)
         .map(|s| s.index())
-        .filter(|i| map[*i].is_some())
-        .or_else(|| map.iter().position(Option::is_some))
+        .filter(|i| is_kept(*i))
+        .or_else(|| (0..lanes.len()).find(|i| is_kept(*i)))
         .ok_or(EncodeError::Empty)?;
 
     octx.write_header_with(container.header_options())?;

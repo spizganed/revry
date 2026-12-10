@@ -129,7 +129,12 @@ pub fn run_in_child(
     stop: &AtomicBool,
     gone: &dyn Fn() -> bool,
 ) -> Result<(u64, String), String> {
-    let mut child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    // Keep the name of the daemon: an exe of `/proc/self/exe` gives none.
+    if let Some(arg0) = std::env::args_os().next() {
+        std::os::unix::process::CommandExt::arg0(&mut cmd, arg0);
+    }
+    let mut child = cmd
         .arg(JOB_ARG)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

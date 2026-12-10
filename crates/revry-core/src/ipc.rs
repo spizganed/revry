@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -41,8 +42,8 @@ pub struct StatusInfo {
     pub buffering: bool,
     /// The user paused the buffer.
     pub paused: bool,
-    /// The user cancelled the portal dialog. No capture runs until the
-    /// user resumes.
+    /// The user cancelled the portal dialog or stopped the screen share.
+    /// No capture runs until the user resumes.
     pub halted: bool,
     /// Seconds of content in the live buffer. 0 when no pipeline runs.
     pub buffer_seconds: u32,
@@ -105,6 +106,20 @@ pub enum Response {
     /// The shrunk file, next to the input.
     Shrunk(PathBuf),
     Error(String),
+}
+
+/// How long a client waits for the answer to `req`. `None`: no limit.
+///
+/// A Shrink job has no length limit: it ends with the job, and the daemon
+/// ends the job when the client leaves. A clip save writes the whole
+/// buffer to disk, which can take long on a slow disk. All other requests
+/// answer at once (`Resume` does not wait for the portal dialog).
+pub fn reply_timeout(req: &Request) -> Option<Duration> {
+    match req {
+        Request::Shrink { .. } => None,
+        Request::Clip => Some(Duration::from_secs(120)),
+        _ => Some(Duration::from_secs(10)),
+    }
 }
 
 /// Write one frame.

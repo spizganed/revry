@@ -40,7 +40,7 @@ fn main() {
         source.set_dmabuf_formats(formats);
     }
     let (tx, rx) = crossbeam_channel::bounded(8);
-    if let Err(e) = source.start(tx) {
+    if let Err(e) = source.start(tx, &revry_capture::Cancel::default()) {
         eprintln!("probe: start failed: {e}");
         std::process::exit(1);
     }

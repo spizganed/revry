@@ -113,6 +113,12 @@ impl AudioCapture {
         let _ = self.cmd.send(Cmd::Rules(rules));
     }
 
+    /// `true` while the capture thread runs. The thread stops by itself
+    /// when the PipeWire connection fails (for example a PipeWire restart).
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// The audio output streams and sources that PipeWire has now.
     pub fn nodes(&self) -> Vec<NodeInfo> {
         self.nodes.lock().map(|n| n.clone()).unwrap_or_default()
@@ -219,6 +225,20 @@ fn run(
     let core = context.connect_rc(None)?;
     let registry = core.get_registry_rc()?;
 
+    // An error on the core object means that the connection is gone (for
+    // example PipeWire restarted). The thread then ends with the error.
+    let core_error: Rc<RefCell<Option<String>>> = Rc::default();
+    let (err_slot, err_quit) = (core_error.clone(), mainloop.clone());
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _seq, res, message| {
+            if id == pw::core::PW_ID_CORE {
+                *err_slot.borrow_mut() = Some(format!("{message} ({res})"));
+                err_quit.quit();
+            }
+        })
+        .register();
+
     let state = Rc::new(RefCell::new(State {
         core: core.clone(),
         graph: Graph::default(),
@@ -319,7 +339,10 @@ fn run(
     s.captures.clear();
     s.node_proxies.clear();
     s.metadata = None;
-    Ok(())
+    match core_error.take() {
+        Some(e) => Err(AudioError::PipeWire(format!("connection lost: {e}"))),
+        None => Ok(()),
+    }
 }
 
 fn node_listener(node: &Node, id: u32, state: Weak<RefCell<State>>) -> NodeListener {

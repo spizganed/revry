@@ -33,5 +33,7 @@ files = { "usr/lib/systemd/user/revry-daemon.service" = "revry-daemon.service", 
 generate-desktop-entry = false
 
 [appimage]
-# linuxdeploy needs the desktop file named after the main binary.
-files = { "usr/share/applications/revry.desktop" = "revry.desktop" }
+# linuxdeploy needs the desktop file named after the main binary. The
+# portal reads the app ID from the name `dev.revry.Revry.desktop`, so the
+# AppImage ships both names.
+files = { "usr/share/applications/revry.desktop" = "revry.desktop", "usr/share/applications/dev.revry.Revry.desktop" = "revry.desktop" }

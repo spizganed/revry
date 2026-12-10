@@ -111,9 +111,10 @@ pub fn codec_order(preferred: Codec) -> Vec<Codec> {
     out
 }
 
-/// GOP length in frames: `fps * keyframe_interval_sec`, at least 1.
+/// GOP length in frames: `fps * keyframe_interval_sec`, at least 1. A
+/// product above `u32::MAX` stays at `u32::MAX`.
 pub fn gop_frames(rec: &Recommended) -> u32 {
-    (rec.fps * rec.keyframe_interval_sec).max(1)
+    rec.fps.saturating_mul(rec.keyframe_interval_sec).max(1)
 }
 
 fn rate_control(rec: &Recommended) -> Result<RateControl, EncodeError> {

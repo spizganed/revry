@@ -100,11 +100,20 @@ fn synthetic_clip_round_trip() {
     };
     assert!(s.paused && !s.buffering, "{s:?}");
     // The buffer stays readable while paused.
-    assert!(matches!(call(&mut c, &Request::Clip), Response::Clip(_)));
+    let r = call(&mut c, &Request::Clip);
+    assert!(matches!(r, Response::Clip(_)), "{r:?}");
 
+    // Resume answers at once; the controller starts the pipeline.
     assert_eq!(call(&mut c, &Request::Resume), Response::Ok);
-    let Response::Status(s) = call(&mut c, &Request::Status) else {
-        panic!("no status");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let s = loop {
+        let Response::Status(s) = call(&mut c, &Request::Status) else {
+            panic!("no status");
+        };
+        if s.buffering || std::time::Instant::now() > deadline {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!s.paused && s.buffering, "{s:?}");
 

@@ -143,6 +143,13 @@ impl EncodeOverrides {
     }
 }
 
+/// The valid range of `buffer_seconds` (1 s to 1 h).
+pub const BUFFER_SECONDS: std::ops::RangeInclusive<u32> = 1..=3600;
+/// The valid range of `encode.fps`.
+pub const FPS: std::ops::RangeInclusive<u32> = 1..=240;
+/// The valid range of `encode.keyframe_interval_sec`.
+pub const KEYFRAME_INTERVAL_SEC: std::ops::RangeInclusive<u32> = 1..=60;
+
 /// The user config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,6 +199,8 @@ pub enum ConfigError {
     /// `save` found a file that is not valid TOML. It is not overwritten.
     Edit(PathBuf, toml_edit::TomlError),
     Write(PathBuf, std::io::Error),
+    /// The file parses, but a value is out of its range.
+    Invalid(PathBuf, String),
 }
 
 impl fmt::Display for ConfigError {
@@ -205,6 +214,7 @@ impl fmt::Display for ConfigError {
                 p.display()
             ),
             Self::Write(p, e) => write!(f, "cannot write {}: {e}", p.display()),
+            Self::Invalid(p, e) => write!(f, "bad value in {}: {e}", p.display()),
         }
     }
 }
@@ -217,13 +227,50 @@ impl Config {
         toml::from_str(text)
     }
 
-    /// Load `path`. A missing file gives the defaults.
+    /// Load `path`. A missing file gives the defaults. A value out of its
+    /// range (see [`Config::validate`]) is an error.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_toml(&text).map_err(|e| ConfigError::Parse(path.into(), e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(ConfigError::Io(path.into(), e)),
-        }
+        let config = match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_toml(&text).map_err(|e| ConfigError::Parse(path.into(), e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(ConfigError::Io(path.into(), e)),
+        };
+        config
+            .validate()
+            .map_err(|e| ConfigError::Invalid(path.into(), e))?;
+        Ok(config)
+    }
+
+    /// Check the values that the encoder cannot use. An encoder that
+    /// cannot open fails each pipeline start, and each start opens a new
+    /// portal session.
+    pub fn validate(&self) -> Result<(), String> {
+        let range = |key: &str, v: Option<u32>, r: std::ops::RangeInclusive<u32>| match v {
+            Some(v) if !r.contains(&v) => {
+                Err(format!("{key} = {v} is not in {}..={}", r.start(), r.end()))
+            }
+            _ => Ok(()),
+        };
+        let one_of = |key: &str, v: &Option<String>, allowed: &[&str]| match v {
+            Some(v) if !allowed.contains(&v.as_str()) => {
+                Err(format!("{key} = {v:?} is not one of {allowed:?}"))
+            }
+            _ => Ok(()),
+        };
+        let e = &self.encode;
+        range("buffer_seconds", self.buffer_seconds, BUFFER_SECONDS)?;
+        range("encode.fps", e.fps, FPS)?;
+        range(
+            "encode.keyframe_interval_sec",
+            e.keyframe_interval_sec,
+            KEYFRAME_INTERVAL_SEC,
+        )?;
+        one_of("encode.codec", &e.codec, &["h264", "hevc", "av1"])?;
+        one_of(
+            "encode.rate_control",
+            &e.rate_control,
+            &["cqp", "vbr", "cbr"],
+        )
     }
 
     /// Write the config to `path` and keep what the user wrote there:
@@ -470,6 +517,40 @@ mod tests {
     #[test]
     fn rejects_bad_mode() {
         assert!(Config::from_toml("[capture]\nmode = \"game\"\n").is_err());
+    }
+
+    #[test]
+    fn load_rejects_values_out_of_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for (text, key) in [
+            ("[encode]\nfps = 0\n", "encode.fps"),
+            ("[encode]\nfps = 100000\n", "encode.fps"),
+            (
+                "[encode]\nkeyframe_interval_sec = 0\n",
+                "keyframe_interval_sec",
+            ),
+            (
+                "[encode]\nkeyframe_interval_sec = 4294967295\n",
+                "keyframe_interval_sec",
+            ),
+            ("buffer_seconds = 0\n", "buffer_seconds"),
+            ("[encode]\ncodec = \"vp9\"\n", "encode.codec"),
+            ("[encode]\nrate_control = \"abr\"\n", "encode.rate_control"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            match Config::load(&path) {
+                Err(ConfigError::Invalid(_, e)) => assert!(e.contains(key), "{text}: {e}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        std::fs::write(
+            &path,
+            "buffer_seconds = 60\n[encode]\nfps = 240\nkeyframe_interval_sec = 1\ncodec = \"av1\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&path).is_ok());
+        assert_eq!(Config::default().validate(), Ok(()));
     }
 
     #[test]

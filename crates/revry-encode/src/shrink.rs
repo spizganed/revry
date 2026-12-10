@@ -200,6 +200,20 @@ pub fn plan_bitrate(
     })
 }
 
+/// Highest video bitrate in kbit/s (500 Mbit/s). The encoder options
+/// `maxrate` and `bufsize` (2 s of data) are in bit/s and must stay below
+/// `i32::MAX`. A very short clip makes a size budget of many Gbit/s.
+const MAX_VIDEO_KBPS: u32 = 500_000;
+
+/// Caps a planned video bitrate. Video above the bitrate of the input
+/// file gains no quality, and the encoder options need `MAX_VIDEO_KBPS`.
+/// The cap never goes below `MIN_VIDEO_KBPS`. Pure.
+fn cap_video_kbps(kbps: u32, input_bytes: u64, duration_s: f64) -> u32 {
+    let input_kbps = input_bytes as f64 * 8.0 / duration_s / 1000.0;
+    let cap = input_kbps.clamp(f64::from(MIN_VIDEO_KBPS), f64::from(MAX_VIDEO_KBPS));
+    kbps.min(cap as u32)
+}
+
 /// Video bitrate in kbit/s for a retry after an output of `actual_bytes`
 /// missed `target_bytes`. Pure.
 ///
@@ -821,9 +835,10 @@ fn run_pass(
         let vst = ictx
             .stream(probe.video)
             .ok_or_else(|| ShrinkError::BadInput("video stream vanished".into()))?;
-        let dec = codec::context::Context::from_parameters(vst.parameters())?
-            .decoder()
-            .video()?;
+        let mut dec = codec::context::Context::from_parameters(vst.parameters())?.decoder();
+        // The decoder needs the packet time base for the times of its frames.
+        dec.set_packet_time_base(vst.time_base());
+        let dec = dec.video()?;
         let (width, height) = (venc.width(), venc.height());
         let (dec_w, dec_h) = (dec.width(), dec.height());
         let vpipe = VideoPipe {
@@ -1008,7 +1023,11 @@ fn shrink_inner(
             let mut plan = plan_bitrate(target, probe.duration_s, has_audio)?;
             // Opus runs in VBR mode, so measure the real size of the mix.
             let measured = measure_mix(input, &probe, plan.audio_kbps, cancel)?;
-            plan.video_kbps = video_kbps_after_audio(target, probe.duration_s, measured)?;
+            plan.video_kbps = cap_video_kbps(
+                video_kbps_after_audio(target, probe.duration_s, measured)?,
+                std::fs::metadata(input).map_or(u64::MAX, |m| m.len()),
+                probe.duration_s,
+            );
             (
                 Rate::Vbr {
                     kbps: plan.video_kbps,
@@ -1168,6 +1187,20 @@ mod tests {
     use super::*;
 
     const TEN_MB: u64 = 10_000_000;
+
+    #[test]
+    fn video_bitrate_is_capped() {
+        // 1 s clip of 50 kB under a 10 MB target: the input rate (400 kbit/s)
+        // is the cap.
+        assert_eq!(cap_video_kbps(80_000, 50_000, 1.0), 400);
+        // Input at 1 Mbit/s and a plan below it: no change.
+        assert_eq!(cap_video_kbps(800, 125_000, 1.0), 800);
+        // A tiny input never takes the video below the minimum.
+        assert_eq!(cap_video_kbps(80_000, 100, 1.0), MIN_VIDEO_KBPS);
+        // Unknown size or huge input: the hard cap, below INT_MAX in bit/s.
+        assert_eq!(cap_video_kbps(u32::MAX, u64::MAX, 0.01), MAX_VIDEO_KBPS);
+        assert!(u64::from(MAX_VIDEO_KBPS) * 2000 < i32::MAX as u64);
+    }
 
     #[test]
     fn presets_map_to_targets() {

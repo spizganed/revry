@@ -148,6 +148,15 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// Removes the frames that wait at the sink.
+    fn discard(&self) {
+        let mut f = frame::Video::empty();
+        // SAFETY: `sink` is a valid buffersink and `f` an empty frame.
+        while unsafe { ffi::av_buffersink_get_frame(self.sink, f.as_mut_ptr()) } >= 0 {}
+    }
+}
+
 impl Drop for Graph {
     fn drop(&mut self) {
         // SAFETY: the graph and its filters belong to this value.
@@ -252,13 +261,36 @@ impl VaapiImporter {
             self.va.sync(&out)?;
             Ok(out)
         });
-        if result.is_err() {
-            // A failed frame can stay in the graph with raw fd numbers
-            // that the caller closes. Drop the graph.
-            self.state = None;
+        match &result {
+            // The driver rejects the buffer: the caller drops the modifier
+            // and the next frame needs a new graph.
+            Err(e) if e.rejected => self.state = None,
+            // A transient error keeps the graph, so its output frames
+            // context stays the one that the encoder uses. Frames that a
+            // failed run left in the graph could be old (and could
+            // hold fds that the caller closes): remove them.
+            Err(_) => {
+                if let Some((graph, ..)) = &self.state {
+                    graph.discard();
+                }
+            }
+            Ok(_) => {}
         }
         result
     }
+}
+
+/// Turns a negative return value of the graph into an error. `hwmap`
+/// returns EINVAL or ENOSYS for a buffer that the driver cannot map: the
+/// driver rejects the buffer. Any other error is transient.
+fn graph_check(ret: i32, what: &str) -> Result<i32, ImportError> {
+    av_check(ret, what).map_err(|e| {
+        if ret == -libc::EINVAL || ret == -libc::ENOSYS {
+            ImportError::rejected(e.msg)
+        } else {
+            e
+        }
+    })
 }
 
 /// Runs one DMA-BUF through the graph. The result is a VA-API frame whose
@@ -314,18 +346,14 @@ fn convert(graph: &Graph, frames: &BufRef, buf: &DmaBuf<'_>) -> Result<frame::Vi
             (*fr).data[0] = desc.cast();
             (*fr).buf[0] = owner;
             (*fr).hw_frames_ctx = frames.new_ref()?.into_raw();
-            // The driver rejects a buffer that `hwmap` cannot map.
-            let rejected = |e: ImportError| ImportError::rejected(e.msg);
-            av_check(
+            graph_check(
                 ffi::av_buffersrc_add_frame_flags(graph.src, fr, 0),
                 "av_buffersrc_add_frame",
-            )
-            .map_err(rejected)?;
-            av_check(
+            )?;
+            graph_check(
                 ffi::av_buffersink_get_frame(graph.sink, out.as_mut_ptr()),
                 "av_buffersink_get_frame",
-            )
-            .map_err(rejected)?;
+            )?;
         }
         Ok(out)
     }
@@ -334,6 +362,17 @@ fn convert(graph: &Graph, frames: &BufRef, buf: &DmaBuf<'_>) -> Result<frame::Vi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_map_errors_are_rejections() {
+        for ret in [-libc::EINVAL, -libc::ENOSYS] {
+            assert!(graph_check(ret, "x").unwrap_err().rejected);
+        }
+        for ret in [-libc::ENOMEM, -libc::EIO, -libc::EAGAIN] {
+            assert!(!graph_check(ret, "x").unwrap_err().rejected);
+        }
+        assert_eq!(graph_check(0, "x"), Ok(0));
+    }
 
     #[test]
     fn planes_of_one_buffer_share_an_object() {

@@ -71,6 +71,24 @@ fn streams(path: &Path) -> Vec<(String, Option<String>)> {
 /// Peak of the decoded samples of stream `index`, without the first and
 /// the last 0.2 s (the codec rings there).
 fn peak(path: &Path, index: usize) -> f32 {
+    let all = decoded(path, index);
+    let skip = AUDIO_RATE as usize / 5 * 2;
+    assert!(all.len() > skip * 3, "too few samples: {}", all.len());
+    all[skip..all.len() - skip]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+/// Peak of the interleaved stereo samples in `[from, to)` seconds.
+fn peak_between(all: &[f32], from: f64, to: f64) -> f32 {
+    let at = |t: f64| (t * f64::from(AUDIO_RATE)) as usize * 2;
+    all[at(from)..at(to).min(all.len())]
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+/// The decoded samples of stream `index` as 48 kHz stereo F32.
+fn decoded(path: &Path, index: usize) -> Vec<f32> {
     use ff::format::Sample;
     use ff::format::sample::Type as T;
     let mut ictx = ff::format::input(path).unwrap();
@@ -117,11 +135,7 @@ fn peak(path: &Path, index: usize) -> f32 {
     }
     dec.send_eof().unwrap();
     take(&mut dec);
-    let skip = AUDIO_RATE as usize / 5 * 2;
-    assert!(all.len() > skip * 3, "too few samples: {}", all.len());
-    all[skip..all.len() - skip]
-        .iter()
-        .fold(0.0f32, |m, v| m.max(v.abs()))
+    all
 }
 
 fn no_part_files(dir: &Path) {
@@ -355,4 +369,85 @@ fn unwritable_folder_gives_eacces() {
     std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(e, ExportError::Io { .. }), "{e:?}");
     assert_eq!(e.errno(), Some(libc::EACCES));
+}
+
+/// An MKV with only audio. Each track is a list of `(start s, end s)`
+/// spans with a sine of 0.3. Time outside the spans has no packets.
+fn make_audio_source(path: &Path, tracks: &[&[(i64, i64)]]) {
+    let buf = revry_encode::ReplayBuffer::new(30, 0);
+    let mut streams = Vec::new();
+    let block_ns = 1_000_000_000 * AUDIO_FRAME as i64 / i64::from(AUDIO_RATE);
+    // Encode in time order, so the buffer takes the packets in order.
+    let mut packets = Vec::new();
+    for (i, spans) in tracks.iter().enumerate() {
+        let mut enc = AudioEncoder::open(128_000, i, &format!("T{i}")).expect("libopus");
+        for &(a, b) in *spans {
+            for n in (a * 1_000_000_000 / block_ns)..(b * 1_000_000_000 / block_ns) {
+                let s: Vec<f32> = (0..AUDIO_FRAME)
+                    .flat_map(|k| {
+                        let t = (n as usize * AUDIO_FRAME + k) as f32 / AUDIO_RATE as f32;
+                        let v = (t * 440.0 * (i as f32 + 1.0) * std::f32::consts::TAU).sin() * 0.3;
+                        [v, v]
+                    })
+                    .collect();
+                packets.extend(enc.encode(n * block_ns, &s).expect("encode"));
+            }
+        }
+        packets.extend(enc.finish().expect("flush"));
+        streams.push(enc.stream_params().clone());
+    }
+    packets.sort_by_key(|p| p.pts);
+    for p in packets {
+        buf.push(p);
+    }
+    save_mkv(&buf.snapshot(), &streams, path).expect("save source");
+}
+
+#[test]
+fn audio_only_input_exports_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    make_audio_source(&src, &[&[(0, 3)], &[(0, 3)]]);
+    let out = dir.path().join("out.mkv");
+    run(&src, &out, &ExportOptions::default()).expect("export");
+    assert_eq!(streams(&out), vec![("OPUS".into(), Some("Mix".into()))]);
+    let (dur, _) = probe(&out);
+    assert!((dur - 3.0).abs() <= 0.2, "duration {dur}");
+    let p = peak(&out, 0);
+    assert!((0.45..=0.7).contains(&p), "peak {p}");
+    // A range cuts an audio-only input too.
+    let cut = dir.path().join("cut.mkv");
+    let opts = ExportOptions {
+        range_ns: Some((1_000_000_000, 2_000_000_000)),
+        audio: Vec::new(),
+    };
+    run(&src, &cut, &opts).expect("export range");
+    let (dur, _) = probe(&cut);
+    assert!((dur - 1.0).abs() <= 0.2, "duration {dur}");
+}
+
+#[test]
+fn gaps_and_an_early_end_keep_the_timing_of_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.mkv");
+    // "Game" plays 0..5 s. "Mic" has 0..1 s and 2..3 s, then it ends.
+    make_audio_source(&src, &[&[(0, 5)], &[(0, 1), (2, 3)]]);
+    let out = dir.path().join("out.mkv");
+    run(&src, &out, &ExportOptions::default()).expect("export");
+    let (dur, _) = probe(&out);
+    assert!((dur - 5.0).abs() <= 0.2, "duration {dur}");
+    let all = decoded(&out, 0);
+    // Both tracks (0.3 each) where both have data. The 440 Hz sine and the
+    // 880 Hz sine add up to about 0.6 at their peaks.
+    let both = [(0.3, 0.9), (2.2, 2.8)];
+    // One track where the other has a gap or has ended.
+    let one = [(1.2, 1.8), (3.3, 4.8)];
+    for (a, b) in both {
+        let p = peak_between(&all, a, b);
+        assert!((0.45..=0.7).contains(&p), "{a}..{b} s: {p}");
+    }
+    for (a, b) in one {
+        let p = peak_between(&all, a, b);
+        assert!((0.25..=0.36).contains(&p), "{a}..{b} s: {p}");
+    }
 }

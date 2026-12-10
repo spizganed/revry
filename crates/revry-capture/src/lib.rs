@@ -67,6 +67,11 @@ pub enum CaptureError {
     PipeWire(String),
     /// The X server failed.
     X11(String),
+    /// The user stopped the screen share (the portal session closed or
+    /// the stream lost its producer).
+    ShareEnded,
+    /// The owner cancelled the start with [`Cancel`].
+    Aborted,
     /// `start` was called twice.
     AlreadyRunning,
     Io(std::io::Error),
@@ -79,6 +84,8 @@ impl fmt::Display for CaptureError {
             Self::Portal(e) => write!(f, "ScreenCast portal: {e}"),
             Self::PipeWire(e) => write!(f, "PipeWire: {e}"),
             Self::X11(e) => write!(f, "X11: {e}"),
+            Self::ShareEnded => write!(f, "the screen share was stopped"),
+            Self::Aborted => write!(f, "the capture start was cancelled"),
             Self::AlreadyRunning => write!(f, "capture is already running"),
             Self::Io(e) => write!(f, "I/O: {e}"),
         }
@@ -86,6 +93,64 @@ impl fmt::Display for CaptureError {
 }
 
 impl std::error::Error for CaptureError {}
+
+/// Cancels a capture start that waits for the portal. The owner keeps a
+/// clone and calls [`Cancel::cancel`]. The start then closes the portal
+/// session (and its dialog) and returns [`CaptureError::Aborted`].
+#[cfg(target_os = "linux")]
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<CancelState>);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct CancelState {
+    set: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+#[cfg(target_os = "linux")]
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.set.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.set.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Completes when [`Cancel::cancel`] is called.
+    async fn cancelled(&self) {
+        loop {
+            // A `Notified` gets `notify_waiters` from its creation on, so
+            // a cancel between the check and the await is not lost.
+            let notified = self.0.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs `fut` until it completes or the cancel comes. `None`: the
+    /// cancel came first. When both are ready, `fut` wins, so a portal
+    /// answer that arrived is not lost.
+    pub(crate) async fn run<F: std::future::Future>(&self, fut: F) -> Option<F::Output> {
+        use std::task::Poll;
+        let mut fut = std::pin::pin!(fut);
+        let mut cancelled = std::pin::pin!(self.cancelled());
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(v) = fut.as_mut().poll(cx) {
+                return Poll::Ready(Some(v));
+            }
+            if cancelled.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
 
 /// Capture settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,12 +198,14 @@ impl CaptureSource {
 
     /// Starts the capture. Frames go to `sender` until `stop`, or until the
     /// backend stops with an error (see [`CaptureSource::take_error`]).
+    /// `cancel` ends a Wayland start that waits for the portal dialog.
     pub fn start(
         &mut self,
         sender: crossbeam_channel::Sender<CapturedFrame>,
+        cancel: &Cancel,
     ) -> Result<(), CaptureError> {
         match self {
-            Self::Wayland(c) => c.start(sender),
+            Self::Wayland(c) => c.start(sender, cancel),
             Self::X11(c) => c.start(sender),
         }
     }
@@ -205,6 +272,28 @@ impl Drop for CaptureSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_ends_a_waiting_future_and_a_ready_future_wins() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let cancel = Cancel::default();
+        assert_eq!(rt.block_on(cancel.run(async { 1 })), Some(1));
+        let c = cancel.clone();
+        let waiter = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(c.run(std::future::pending::<()>()))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cancel.cancel();
+        assert_eq!(waiter.join().unwrap(), None);
+        // After the cancel, a ready future still wins.
+        assert_eq!(rt.block_on(cancel.run(async { 2 })), Some(2));
+        assert_eq!(rt.block_on(cancel.run(std::future::pending::<()>())), None);
+    }
 
     #[test]
     fn error_slot_keeps_first_error() {

@@ -1,9 +1,13 @@
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use revry_core::ipc::{self, Request, Response};
+
+/// The daemon reads each request at once.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(name = "revry", version, about = "Control the Revry daemon")]
@@ -78,15 +82,30 @@ fn run(cmd: Cmd) -> Result<(), String> {
 }
 
 fn send(req: &Request) -> Result<Response, String> {
-    let path = ipc::socket_path();
-    let mut stream = UnixStream::connect(&path).map_err(|e| {
+    send_to(&ipc::socket_path(), req, ipc::reply_timeout(req))
+}
+
+/// Send `req` to the daemon on `path` and wait at most `timeout` for the
+/// answer (`None`: no limit).
+fn send_to(path: &Path, req: &Request, timeout: Option<Duration>) -> Result<Response, String> {
+    let mut stream = UnixStream::connect(path).map_err(|e| {
         format!(
             "daemon is not running (cannot connect to {}: {e}). Start `revry-daemon`.",
             path.display()
         )
     })?;
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .and_then(|()| stream.set_read_timeout(timeout))
+        .map_err(|e| format!("socket: {e}"))?;
     ipc::write_frame(&mut stream, req).map_err(|e| format!("send failed: {e}"))?;
-    ipc::read_frame(&mut stream).map_err(|e| format!("read failed: {e}"))
+    ipc::read_frame(&mut stream).map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!(
+            "the daemon did not answer in {} s",
+            timeout.unwrap_or_default().as_secs()
+        ),
+        _ => format!("read failed: {e}"),
+    })
 }
 
 fn spawn_ui() -> Result<(), String> {
@@ -99,4 +118,30 @@ fn spawn_ui() -> Result<(), String> {
         .spawn()
         .map(drop)
         .map_err(|e| format!("cannot start {}: {e}", program.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    #[test]
+    fn a_daemon_that_does_not_answer_times_out() {
+        let path = std::env::temp_dir().join(format!("revry-cli-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        // The daemon takes the request and never answers.
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _: Request = ipc::read_frame(&mut s).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let err = send_to(&path, &Request::Status, Some(Duration::from_millis(200))).unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 }

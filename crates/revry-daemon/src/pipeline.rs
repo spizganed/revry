@@ -10,10 +10,16 @@
 //!   packets to the `ReplayBuffer` (stream 0). A DMA-BUF frame goes to the
 //!   GPU importer. The encoder then takes GPU frames. With no importer,
 //!   the capture offers SHM only.
-//! - audio source: PipeWire (`AudioCapture`) or synthetic sine tones.
+//! - audio source: PipeWire (`AudioCapture`) or synthetic sine tones. The
+//!   `revry-audio` thread starts the PipeWire capture again after a failed
+//!   start or a lost connection, with a growing delay.
 //! - audio encode: mixes the chunks into 20 ms blocks per track and
 //!   pushes Opus packets to the same buffer (streams 1..). A track that
 //!   stays silent reuses one silent packet and does not encode.
+//!
+//! Each thread holds an [`ExitGuard`]: a thread that ends before the stop
+//! (an error or a panic) marks the pipeline as failed, and the daemon
+//! starts a new one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -23,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver as FrameRx, RecvTimeoutError, Sender as FrameTx, TrySendError};
 use revry_audio::{AudioCapture, AudioChunk, Mixer, RoutingRules, Track};
+pub use revry_capture::Cancel;
 use revry_capture::frame::{drm, monotonic_ns};
 use revry_capture::x11::X11Capture;
 use revry_capture::{
@@ -34,6 +41,7 @@ use revry_encode::{
     Snapshot, StreamParams, VideoFrame, candidates,
 };
 
+use crate::backoff::Backoff;
 use crate::convert::{to_dmabuf, to_video_frame};
 
 /// Frames that wait for the encoder. More frames are dropped.
@@ -111,6 +119,7 @@ impl From<CaptureError> for StartError {
             CaptureError::Portal(m) if m.contains("was cancelled") => {
                 Self::Cancelled(e.to_string())
             }
+            CaptureError::ShareEnded => Self::Cancelled(e.to_string()),
             _ => Self::Failed(e.to_string()),
         }
     }
@@ -224,12 +233,42 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Shared flags of the pipeline threads.
+#[derive(Default)]
 struct Flags {
     stop: AtomicBool,
-    /// A thread stopped by itself (capture or encoder error).
+    /// A thread stopped by itself (capture or encoder error, panic).
     failed: AtomicBool,
+    /// The user stopped the screen share. A new start would ask again.
+    share_ended: AtomicBool,
     /// Frames dropped before the encoder (synthetic source and DMA-BUF).
     drops: AtomicU64,
+}
+
+/// Held by each pipeline thread. When the thread ends before the stop,
+/// also by a panic, the drop marks the pipeline as failed.
+struct ExitGuard(Arc<Flags>);
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        if !self.0.stop.load(Ordering::Relaxed) {
+            self.0.failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Starts a pipeline thread that holds an [`ExitGuard`].
+fn spawn_guarded(
+    name: &str,
+    flags: &Arc<Flags>,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    let guard = ExitGuard(Arc::clone(flags));
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _guard = guard;
+            f();
+        })
 }
 
 /// A running pipeline.
@@ -237,13 +276,13 @@ pub struct Pipeline {
     handle: BufferHandle,
     flags: Arc<Flags>,
     capture: Option<Arc<Mutex<CaptureSource>>>,
-    audio: Option<AudioCapture>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Pipeline {
     /// Open the audio encoders, start the sources and the encode threads.
-    pub fn start(spec: &PipelineSpec) -> Result<Self, StartError> {
+    /// `cancel` ends a capture start that waits for the portal dialog.
+    pub fn start(spec: &PipelineSpec, cancel: &Cancel) -> Result<Self, StartError> {
         let buffer = Arc::new(ReplayBuffer::new(spec.buffer_seconds, 0));
         let tracks = spec.routing.tracks();
         let mut audio_encoders = Vec::new();
@@ -257,16 +296,11 @@ impl Pipeline {
         let candidates = candidates(&spec.profile, u32::MAX, spec.preference)
             .map_err(|e| format!("encoder candidates: {e}"))?;
         let handle = BufferHandle::new(buffer, streams);
-        let flags = Arc::new(Flags {
-            stop: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-            drops: AtomicU64::new(0),
-        });
+        let flags = Arc::new(Flags::default());
         let mut p = Self {
             handle: handle.clone(),
             flags: Arc::clone(&flags),
             capture: None,
-            audio: None,
             threads: Vec::new(),
         };
 
@@ -293,13 +327,13 @@ impl Pipeline {
                     }
                 }
                 importer = open_importer(spec, &mut cap);
-                cap.start(frame_tx)?;
+                cap.start(frame_tx, cancel)?;
                 log::info!("capture: {:?} backend", cap.kind());
                 p.capture = Some(Arc::new(Mutex::new(cap)));
-                match AudioCapture::start(spec.routing.clone(), chunk_tx) {
-                    Ok(a) => p.audio = Some(a),
-                    Err(e) => log::warn!("audio capture: {e}; audio tracks stay silent"),
-                }
+                let (routing, f) = (spec.routing.clone(), Arc::clone(&flags));
+                p.spawn("revry-audio-run", move || {
+                    audio_capture(&routing, &chunk_tx, &f)
+                })?;
                 spec.profile.recommended.fps
             }
             Source::Synthetic(v) => {
@@ -336,9 +370,7 @@ impl Pipeline {
     }
 
     fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), StartError> {
-        let t = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(f)
+        let t = spawn_guarded(name, &self.flags, f)
             .map_err(|e| StartError::Failed(format!("thread {name}: {e}")))?;
         self.threads.push(t);
         Ok(())
@@ -352,6 +384,12 @@ impl Pipeline {
     /// True when a thread stopped by itself. The owner restarts it.
     pub fn failed(&self) -> bool {
         self.flags.failed.load(Ordering::Relaxed)
+    }
+
+    /// True when the pipeline failed because the user stopped the screen
+    /// share. The owner must not start again by itself.
+    pub fn share_ended(&self) -> bool {
+        self.flags.share_ended.load(Ordering::Relaxed)
     }
 
     /// Dropped video frames: before the encoder and in the capture backend.
@@ -373,9 +411,6 @@ impl Pipeline {
         self.flags.stop.store(true, Ordering::Relaxed);
         if let Some(c) = self.capture.take() {
             lock(&c).stop();
-        }
-        if let Some(a) = self.audio.take() {
-            a.stop();
         }
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -581,7 +616,13 @@ impl VideoSink<'_> {
             Input::Gpu(g) => enc.encode_gpu(g),
         };
         match encoded {
-            Ok(packets) => packets.into_iter().for_each(|p| self.handle.buffer.push(p)),
+            Ok(packets) => {
+                // The AV1 crop is known only after the first packet.
+                if let Some(p) = enc.take_changed_params() {
+                    lock(&self.handle.streams)[0] = Some(p);
+                }
+                packets.into_iter().for_each(|p| self.handle.buffer.push(p));
+            }
             Err(revry_encode::EncodeError::BadFrame(m)) => {
                 // The capture size changed.
                 log::info!("video: {m}; encoder opens again");
@@ -811,9 +852,12 @@ fn video_loop(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if !flags.stop.load(Ordering::Relaxed) {
-                    let cause = capture
-                        .and_then(|c| lock(c).take_error())
-                        .map_or_else(|| "source closed".to_string(), |e| e.to_string());
+                    let cause = capture.and_then(|c| lock(c).take_error());
+                    if matches!(cause, Some(CaptureError::ShareEnded)) {
+                        flags.share_ended.store(true, Ordering::Relaxed);
+                    }
+                    let cause =
+                        cause.map_or_else(|| "source closed".to_string(), |e| e.to_string());
                     log::error!("video: capture stopped: {cause}");
                     flags.failed.store(true, Ordering::Relaxed);
                 }
@@ -823,6 +867,50 @@ fn video_loop(
         if !vl.repeat_due() {
             return;
         }
+    }
+}
+
+/// An audio capture that ran this long counts as good: the retry delay
+/// starts over.
+const AUDIO_PROVEN: Duration = Duration::from_secs(10);
+/// How often the audio thread looks at the stop flag and the capture.
+const AUDIO_POLL: Duration = Duration::from_millis(100);
+
+/// Runs the PipeWire audio capture until the pipeline stops. A failed
+/// start (PipeWire is not up yet at login) or a capture that stops by
+/// itself starts again after the [`Backoff`] delay. Until then the tracks
+/// stay silent.
+fn audio_capture(routing: &RoutingRules, chunks: &SyncSender<AudioChunk>, flags: &Flags) {
+    let stopped = || flags.stop.load(Ordering::Relaxed);
+    let mut backoff = Backoff::default();
+    while !stopped() {
+        if backoff.ready(Instant::now()) {
+            match AudioCapture::start(routing.clone(), chunks.clone()) {
+                Ok(capture) => {
+                    let started = Instant::now();
+                    while !stopped() && capture.is_running() {
+                        std::thread::sleep(AUDIO_POLL);
+                    }
+                    if stopped() {
+                        capture.stop();
+                        return;
+                    }
+                    if started.elapsed() >= AUDIO_PROVEN {
+                        backoff.reset();
+                    }
+                    let delay = backoff.fail(Instant::now());
+                    log::warn!("audio capture stopped; next try in {} s", delay.as_secs());
+                }
+                Err(e) => {
+                    let delay = backoff.fail(Instant::now());
+                    log::warn!(
+                        "audio capture: {e}; audio tracks stay silent; next try in {} s",
+                        delay.as_secs()
+                    );
+                }
+            }
+        }
+        std::thread::sleep(AUDIO_POLL);
     }
 }
 
@@ -1043,6 +1131,29 @@ mod tests {
             import_action(false, TRANSIENT_FAILURES),
             ImportAction::DropAll
         );
+    }
+
+    #[test]
+    fn a_thread_that_ends_before_the_stop_fails_the_pipeline() {
+        let flags = Arc::new(Flags::default());
+        // A panic: the guard drops while the thread unwinds.
+        let t = spawn_guarded("test-panic", &flags, || panic!("boom")).unwrap();
+        assert!(t.join().is_err());
+        assert!(flags.failed.load(Ordering::Relaxed));
+
+        let flags = Arc::new(Flags::default());
+        let t = spawn_guarded("test-return", &flags, || {}).unwrap();
+        t.join().unwrap();
+        assert!(flags.failed.load(Ordering::Relaxed));
+
+        // After the stop, an end is not a failure.
+        let flags = Arc::new(Flags::default());
+        flags.stop.store(true, Ordering::Relaxed);
+        spawn_guarded("test-stop", &flags, || {})
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!flags.failed.load(Ordering::Relaxed));
     }
 
     #[test]

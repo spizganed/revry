@@ -17,7 +17,8 @@ libc.workspace = true
 ashpd = { version = "0.14", features = ["screencast", "pipewire"] }
 pipewire = { version = "0.10", features = ["v0_3_65"] }
 x11rb = { version = "0.14", features = ["shm"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
