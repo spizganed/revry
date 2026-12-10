@@ -6,8 +6,9 @@ name = "revry"
 summary = "Instant replay clips with hardware encoding"
 license = "MIT"
 url = "https://github.com/spizganed/revry"
-# Shared library requires come from the ELF files (libavcodec.so.62, libpipewire-0.3, libva).
-auto-req = "auto"
+# auto-req also adds the transitive sonames of the build host (for example
+# libx265.so.217), which differ on Fedora. The list below is explicit.
+auto-req = "disabled"
 assets = [
   { source = "target/release/revry", dest = "/usr/bin/revry", mode = "755" },
   { source = "target/release/revry-daemon", dest = "/usr/bin/revry-daemon", mode = "755" },
@@ -24,4 +25,21 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.requires]
+# FFmpeg 8 sonames: Fedora 45+ has FFmpeg 9, which this build cannot use.
+"libavcodec.so.62()(64bit)" = "*"
+"libavformat.so.62()(64bit)" = "*"
+"libavfilter.so.11()(64bit)" = "*"
+"libavutil.so.60()(64bit)" = "*"
+"libswscale.so.9()(64bit)" = "*"
+"libswresample.so.6()(64bit)" = "*"
+pipewire-libs = "*"
+alsa-lib = "*"
+libva = "*"
+libdrm = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libxcb = "*"
+libwayland-client = "*"
+fontconfig = "*"
+freetype = "*"
 xdg-desktop-portal = "*"

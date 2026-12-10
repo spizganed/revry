@@ -46,7 +46,7 @@ Download packages for `v0.1.0` from [GitHub Releases](https://github.com/spizgan
 
 - **AppImage** (`Revry-0.1.0-x86_64.AppImage`): `chmod +x Revry-0.1.0-x86_64.AppImage` and run it (or double-click).
 - **Ubuntu 26.04 / Debian** (`.deb`): `sudo apt install ./revry_0.1.0_amd64.deb`
-- **Fedora 43+** (`.rpm`): `sudo dnf install ./revry-0.1.0-1.x86_64.rpm`
+- **Fedora 43+** (`.rpm`): enable [RPM Fusion](https://rpmfusion.org/Configuration) (`rpmfusion-free` and `rpmfusion-nonfree`) for `ffmpeg-libs`, then `sudo dnf install ./revry-0.1.0-1.x86_64.rpm`. (Fedora 43–44 ship FFmpeg 8 / `libavcodec.so.62`; Fedora 45+ ships FFmpeg 9 / `libavcodec.so.63`, which requires building from source or using the Flatpak/AppImage.)
 - **Arch / CachyOS (AUR)**: install `revry-bin` (prebuilt) or `revry-git` (source) from `packaging/linux/aur/` or your AUR helper.
 - **Tarball** (`revry-0.1.0-x86_64-linux.tar.gz`): extract `revry`, `revry-daemon`, and `revry-ui` into one folder on your `PATH` (for example `~/.local/bin` or `/usr/local/bin`). If you install `revry-daemon.service` to `~/.config/systemd/user/`, update `ExecStart=/usr/bin/revry-daemon` to match where you placed `revry-daemon`.
 
@@ -55,6 +55,7 @@ A Flatpak manifest is in `packaging/linux/flatpak/` (requires generating `cargo-
 Revry needs FFmpeg 8 (`libavcodec` 62). The packages that Revry needs at run time:
 
 - Ubuntu 26.04: `libavcodec62`, `libavformat62`, `libavfilter11`, `libavutil60`, `libswscale9`, `libswresample6`, `libpipewire-0.3-0t64`, `libasound2t64`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcb1`, `libva2`, `libdrm2`, `libfontconfig1`, `libfreetype6`, `libwayland-client0`, `xdg-desktop-portal`. Add `rclone` for upload.
+- Fedora 43+: `ffmpeg-libs` (RPM Fusion free), `pipewire-libs`, `alsa-lib`, `libva`, `libdrm`, `libxkbcommon`, `libxkbcommon-x11`, `libxcb`, `libwayland-client`, `fontconfig`, `freetype`, `xdg-desktop-portal`. Add `rclone` for upload.
 - Arch and CachyOS: `ffmpeg` (8 or newer), `pipewire`, `libva`, `libxkbcommon`, `libxkbcommon-x11`, `xdg-desktop-portal`. Add `rclone` for upload.
 
 ## Build from source
