@@ -11,12 +11,12 @@
 //! D3D11 textures with `set_gpu_frames`) are the same as in `win_dxgi`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
     GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -46,8 +46,39 @@ use crate::{CaptureError, ErrorSlot, report_error, take_error};
 /// Frame pool buffers: the backend holds the newest frame, the compositor
 /// fills the others.
 const BUFFERS: i32 = 3;
-/// Poll period while no new frame is waiting.
+/// Poll period while the consumer is behind.
 const POLL: Duration = Duration::from_millis(2);
+/// Longest wait for a new frame: stop and the monitor check run at least
+/// this often.
+const FRAME_WAIT: Duration = Duration::from_millis(20);
+
+/// Set by the pool's `FrameArrived` event, so the loop sleeps until a frame
+/// comes instead of polling every 2 ms (500 wakeups a second on a still
+/// desktop).
+#[derive(Default)]
+struct Arrived {
+    flag: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Arrived {
+    fn notify(&self) {
+        if let Ok(mut f) = self.flag.lock() {
+            *f = true;
+            self.cv.notify_one();
+        }
+    }
+
+    /// Wait until a frame arrived since the last wait, at most `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let Ok(f) = self.flag.lock() else {
+            return thread::sleep(POLL);
+        };
+        if let Ok((mut f, _)) = self.cv.wait_timeout_while(f, timeout, |f| !*f) {
+            *f = false;
+        }
+    }
+}
 
 fn win(what: &str) -> impl Fn(windows::core::Error) -> CaptureError + '_ {
     move |e| CaptureError::Windows(format!("{what}: {e}"))
@@ -200,6 +231,8 @@ struct Session {
     device: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    arrived: Arc<Arrived>,
+    arrived_token: i64,
     /// `HMONITOR` as an integer, as in `win_dxgi`.
     monitor: isize,
     size: SizeInt32,
@@ -232,6 +265,15 @@ impl Session {
             size,
         )
         .map_err(win("CreateFreeThreaded"))?;
+        // The free-threaded pool raises the event on a system thread.
+        let arrived = Arc::new(Arrived::default());
+        let a = Arc::clone(&arrived);
+        let arrived_token = pool
+            .FrameArrived(&TypedEventHandler::new(move |_, _| {
+                a.notify();
+                Ok(())
+            }))
+            .map_err(win("FrameArrived"))?;
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(win("CreateCaptureSession"))?;
@@ -256,6 +298,8 @@ impl Session {
             device,
             pool,
             session,
+            arrived,
+            arrived_token,
             monitor,
             size,
         })
@@ -264,6 +308,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.arrived_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -335,7 +380,7 @@ fn run_loop(
 
         let now = monotonic_ns();
         if latest.is_none() {
-            thread::sleep(POLL);
+            s.arrived.wait(FRAME_WAIT);
             continue;
         }
         if sender.is_full() {
